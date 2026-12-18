@@ -7,13 +7,16 @@ from typing import List
 
 import customtkinter as ctk
 
+from sacd_studio.core.cd_exporter import export_files_to_redbook_cd
 from sacd_studio.core.dsd_reader import (
     load_sdm_profile,
     probe_dsd_track,
     transcode_high_dsd_to_file,
 )
+from sacd_studio.core.sacd_extractor import inspect_sacd_iso
 from sacd_studio.services.tools_manager import save_settings
 from sacd_studio.ui.dialogs import TranscodeDspDialog, attach_tooltip
+from sacd_studio.ui.dialogs.transcode_dsp import TC_FMT_GUI_MAP, TC_GAIN_GUI_MAP
 from sacd_studio.ui.theme import (
     ACCENT,
     ACCENT_HOVER,
@@ -28,6 +31,9 @@ from sacd_studio.ui.theme import (
     BTN_DANGER_HOVER,
     BTN_SEC,
     BTN_SEC_HOVER,
+    CD_CLIP_GUARD_GUI_MAP,
+    CD_DITHER_GUI_MAP,
+    CD_GAIN_GUI_MAP,
     CH_MAP_GUI_MAP,
     DEEMPH_MODE_GUI_MAP,
     DSD_PRESET_GUI_MAP,
@@ -45,20 +51,6 @@ from sacd_studio.ui.theme import (
     _fmt_duration,
     _open_folder_in_explorer,
 )
-
-TC_FMT_GUI_MAP = {"DSF (.dsf)": "dsf", "WavPack (.wv)": "wv"}
-TC_GAIN_GUI_MAP = {
-    "0 dB": 0.0,
-    "-1 dB": -1.0,
-    "-2 dB": -2.0,
-    "-3 dB": -3.0,
-    "-4 dB": -4.0,
-    "-6 dB (SACD Ref)": -6.0,
-    "-9 dB": -9.0,
-    "-12 dB": -12.0,
-    "+3 dB": 3.0,
-    "+6 dB": 6.0,
-}
 
 
 class TranscodeTabMixin:
@@ -240,27 +232,34 @@ class TranscodeTabMixin:
         self.tc_progress.set(0.0)
         self.tc_progress.grid(row=0, column=0, sticky="ew", padx=(0, 12))
 
+        self.btn_tc_burn_cd = ctk.CTkButton(
+            act_row, text="Send to Burn Disc", width=128, height=34, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(size=12, weight="bold"),
+            state="disabled", command=self._tc_send_to_burn_disc,
+        )
+        self.btn_tc_burn_cd.grid(row=0, column=1, padx=(0, 8))
+
         self.btn_tc_open_out = ctk.CTkButton(
             act_row, text="Open Folder", width=98, height=34, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(size=12),
             command=self._tc_open_outdir,
         )
-        self.btn_tc_open_out.grid(row=0, column=1, padx=(0, 8))
+        self.btn_tc_open_out.grid(row=0, column=2, padx=(0, 8))
 
         self.btn_tc_cancel = ctk.CTkButton(
             act_row, text="Cancel", width=80, height=34, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(size=12),
             state="disabled", command=self._tc_cancel,
         )
-        self.btn_tc_cancel.grid(row=0, column=2, padx=(0, 8))
+        self.btn_tc_cancel.grid(row=0, column=3, padx=(0, 8))
 
         self.btn_tc_start = ctk.CTkButton(
-            act_row, text="Transcode to DSD64", width=164, height=34, corner_radius=8,
+            act_row, text="Transcode to DSD64", width=174, height=34, corner_radius=8,
             fg_color=ACCENT, hover_color=ACCENT_HOVER,
             font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
             command=self._tc_start,
         )
-        self.btn_tc_start.grid(row=0, column=3)
+        self.btn_tc_start.grid(row=0, column=4)
 
         # Row 3: Status line
         ctk.CTkLabel(
@@ -276,34 +275,54 @@ class TranscodeTabMixin:
         TranscodeDspDialog(self, self)
         self._update_tc_dsp_pill()
 
+    def _tc_send_to_burn_disc(self):
+        target = getattr(self, "last_tc_cd_cue", "") or self.var_tc_outdir.get().strip()
+        if target and os.path.exists(target):
+            self._open_burn_dialog(mode="audio_cd", source_path=target)
+        else:
+            self._open_burn_dialog(mode="audio_cd")
+
     def _update_tc_dsp_pill(self):
         if not hasattr(self, "var_tc_dsp_pill"):
             return
-        fmt_short = "DSF" if "DSF" in self.var_tc_fmt.get() else "DFF"
-        sdm_short = self.var_tc_sdm_order.get().replace(" CRFB", "").replace("Custom JSON...", "Custom JSON")
-        parts = [fmt_short, sdm_short, self.var_tc_sdm_dither.get(), self.var_tc_dsd_preset.get()]
-        gain = self.var_tc_gain.get()
-        if gain != "0 dB":
-            parts.append(f"Gain {gain}")
-        lufs = self.var_tc_target_lufs.get()
-        if lufs != "Off":
-            parts.append(lufs)
-        lim = self.var_tc_pre_sdm_limiter.get()
-        if lim != "Off":
-            parts.append(lim)
-        if self.var_tc_hdcd.get() != "Off":
-            parts.append(f"HDCD: {self.var_tc_hdcd.get()}")
-        if self.var_tc_deemph.get() != "Off":
-            parts.append(f"De-Emph: {self.var_tc_deemph.get()}")
-        if self.var_tc_dc_block.get():
-            parts.append("DC Block")
-        if self.var_tc_phase_invert.get():
-            parts.append("Invert Ø")
-        if self.var_tc_ch_map.get() != "Default Layout":
-            parts.append(self.var_tc_ch_map.get())
-        summary = " • ".join(parts)
+        fmt_key = TC_FMT_GUI_MAP.get(self.var_tc_fmt.get(), "dsf")
+        if fmt_key == "cd_redbook":
+            cd_g = self.var_tc_cd_gain.get() if hasattr(self, "var_tc_cd_gain") else "+6 dB (SACD Ref)"
+            cd_d = self.var_tc_cd_dither.get() if hasattr(self, "var_tc_cd_dither") else "TPDF"
+            cd_cg = self.var_tc_cd_clip_guard.get() if hasattr(self, "var_tc_cd_clip_guard") else "Auto-Safe Gain (-0.1 dBTP)"
+            parts = ["Audio CD 16b/44.1k + CUE", f"Gain {cd_g.replace(' (SACD Ref)', '')}", cd_d, cd_cg.split(" (")[0]]
+            summary = " • ".join(parts)
+            tip = f"Active Red Book Audio CD settings:\n{summary}\n\nClick 'Transcoder & DSP...' to edit."
+            if hasattr(self, "btn_tc_start"):
+                self.btn_tc_start.configure(text="Export Audio CD + CUE")
+        else:
+            fmt_short = "DSF" if fmt_key == "dsf" else "WV"
+            sdm_short = self.var_tc_sdm_order.get().replace(" CRFB", "").replace("Custom JSON...", "Custom JSON")
+            parts = [fmt_short, sdm_short, self.var_tc_sdm_dither.get(), self.var_tc_dsd_preset.get()]
+            gain = self.var_tc_gain.get()
+            if gain != "0 dB":
+                parts.append(f"Gain {gain}")
+            lufs = self.var_tc_target_lufs.get()
+            if lufs != "Off":
+                parts.append(lufs)
+            lim = self.var_tc_pre_sdm_limiter.get()
+            if lim != "Off":
+                parts.append(lim)
+            if self.var_tc_hdcd.get() != "Off":
+                parts.append(f"HDCD: {self.var_tc_hdcd.get()}")
+            if self.var_tc_deemph.get() != "Off":
+                parts.append(f"De-Emph: {self.var_tc_deemph.get()}")
+            if self.var_tc_dc_block.get():
+                parts.append("DC Block")
+            if self.var_tc_phase_invert.get():
+                parts.append("Invert Ø")
+            if self.var_tc_ch_map.get() != "Default Layout":
+                parts.append(self.var_tc_ch_map.get())
+            summary = " • ".join(parts)
+            tip = f"Active Transcoder & Mastering DSP settings:\n{summary}\n\nClick 'Transcoder & DSP...' to edit."
+            if hasattr(self, "btn_tc_start"):
+                self.btn_tc_start.configure(text="Transcode to DSD64")
         self.var_tc_dsp_pill.set(summary)
-        tip = f"Active Transcoder & Mastering DSP settings:\n{summary}\n\nClick 'Transcoder & DSP...' to edit."
         for obj in getattr(self, "_tc_pill_tip_objs", ()):
             obj.set_text(tip)
 
@@ -333,6 +352,7 @@ class TranscodeTabMixin:
             return
         existing = {item["path"] for item in self.transcode_items}
         added = 0
+        allowed_exts = SUPPORTED_AUDIO_EXTS + (".iso",)
         for raw_p in paths:
             p = os.path.abspath(raw_p)
             if os.path.isdir(p):
@@ -357,7 +377,24 @@ class TranscodeTabMixin:
                                 pass
             elif os.path.isfile(p):
                 ext = os.path.splitext(p)[1].lower()
-                if ext in SUPPORTED_AUDIO_EXTS and p not in existing:
+                if ext == ".iso" and p not in existing:
+                    try:
+                        disc = inspect_sacd_iso(p)
+                        a0 = disc.areas[0] if disc.areas else None
+                        dur = sum(t.duration_sec for t in a0.tracks) if a0 else 0.0
+                        self.transcode_items.append({
+                            "path": p,
+                            "title": disc.album_title or os.path.basename(p),
+                            "rate": "2,822,400 Hz" if a0 else "SACD ISO",
+                            "channels": _fmt_channels(a0.channels) if a0 else "—",
+                            "duration": _fmt_duration(dur),
+                            "fmt": f"SACD ISO  •  {os.path.dirname(p)}",
+                        })
+                        existing.add(p)
+                        added += 1
+                    except Exception as exc:
+                        messagebox.showwarning("Invalid SACD ISO", f"Could not inspect {os.path.basename(p)}:\n{exc}")
+                elif ext in allowed_exts and p not in existing:
                     try:
                         trk = probe_dsd_track(p)
                         self.transcode_items.append({
@@ -374,15 +411,15 @@ class TranscodeTabMixin:
                         messagebox.showwarning("Unsupported Audio File", f"Could not probe {os.path.basename(p)}:\n{exc}")
         if added:
             self._refresh_transcode_tree()
-            self.var_tc_status.set(f"Queued {added} file(s) for DSD64 mastering transcode.")
+            self.var_tc_status.set(f"Queued {added} file(s) for transcoding / CD export.")
 
     def _tc_add_files(self):
         if self.transcoding:
             return
         paths = filedialog.askopenfilenames(
-            title="Select DSD128+ or Hi-Res PCM Files to Transcode",
+            title="Select DSD128+, Hi-Res PCM, or SACD ISO Files",
             filetypes=[
-                ("Audio Files", "*.dsf *.dff *.wv *.flac *.wav *.aiff *.aif *.m4a *.ape *.ofr"),
+                ("Audio & SACD ISO Files", "*.dsf *.dff *.wv *.flac *.wav *.aiff *.aif *.m4a *.ape *.ofr *.iso"),
                 ("All Files", "*.*"),
             ],
         )
@@ -436,7 +473,7 @@ class TranscodeTabMixin:
         self.var_tc_count.set(f"{len(self.transcode_items)} file(s) queued")
 
     def _tc_browse_outdir(self):
-        folder = filedialog.askdirectory(title="Select Output Folder for Transcoded DSD64 Files")
+        folder = filedialog.askdirectory(title="Select Output Folder for Transcoded Files")
         if folder:
             self.var_tc_outdir.set(folder)
 
@@ -449,18 +486,80 @@ class TranscodeTabMixin:
 
     def _tc_cancel(self):
         self.transcode_cancel.set()
-        self.var_tc_status.set("Cancelling transcode after current file completes...")
+        self.var_tc_status.set("Cancelling after current operation completes...")
 
     def _tc_start(self):
         if self.transcoding:
             return
         if not self.transcode_items:
-            messagebox.showinfo("No Files Queued", "Add one or more DSD128+ or hi-res PCM files first.")
+            messagebox.showinfo("No Files Queued", "Add one or more DSD128+, hi-res PCM, or SACD ISO files first.")
             return
 
         fmt = TC_FMT_GUI_MAP.get(self.var_tc_fmt.get(), "dsf")
-        ext = f".{fmt}"
         out_dir = self.var_tc_outdir.get().strip()
+        if fmt == "cd_redbook":
+            paths = [x["path"] for x in self.transcode_items]
+            eff_out = out_dir or os.path.join(os.path.dirname(paths[0]), "RedBook_Audio_CD")
+            os.makedirs(eff_out, exist_ok=True)
+            cd_gain = CD_GAIN_GUI_MAP.get(self.var_tc_cd_gain.get(), 6.0)
+            cd_dither = CD_DITHER_GUI_MAP.get(self.var_tc_cd_dither.get(), "tpdf")
+            cd_cg = CD_CLIP_GUARD_GUI_MAP.get(self.var_tc_cd_clip_guard.get(), "auto_safe")
+
+            self.transcoding = True
+            self.transcode_cancel.clear()
+            self.btn_tc_start.configure(state="disabled")
+            self.btn_tc_cancel.configure(state="normal")
+            self.btn_tc_burn_cd.configure(state="disabled")
+            self.tc_progress.set(0.0)
+            self.var_tc_status.set("Exporting Red Book Audio CD (16-bit / 44.1 kHz + CUE)...")
+
+            def cd_worker():
+                try:
+                    res = export_files_to_redbook_cd(
+                        paths=paths,
+                        output_dir=eff_out,
+                        gain_db=cd_gain,
+                        dither_mode=cd_dither,
+                        clip_guard=cd_cg,
+                        generate_cue=True,
+                        progress_cb=lambda i, tot, msg: self.after(
+                            0, lambda st=i, t=tot, m=msg: (self.tc_progress.set(st / max(1, t)), self.var_tc_status.set(m))
+                        ),
+                        cancel_event=self.transcode_cancel,
+                    )
+                    cue_p = str(res.get("cue_path") or eff_out)
+                    cnt = len(res.get("wav_files", []))
+                    self.after(
+                        0,
+                        lambda cp=cue_p, n=cnt, edb=res.get("effective_gain_db", 0.0): (
+                            setattr(self, "last_tc_cd_cue", cp),
+                            self.btn_tc_burn_cd.configure(state="normal"),
+                            self.tc_progress.set(1.0),
+                            self.var_tc_status.set(f"Exported {n} Red Book CD track(s) ({edb:+.2f} dB) + CUE to {eff_out}"),
+                        ),
+                    )
+                except Exception as exc:
+                    self.after(
+                        0,
+                        lambda err=str(exc): (
+                            self.var_tc_status.set(f"Audio CD export failed: {err}"),
+                            messagebox.showerror("Audio CD Export Failed", err),
+                        ),
+                    )
+                finally:
+                    self.after(
+                        0,
+                        lambda: (
+                            setattr(self, "transcoding", False),
+                            self.btn_tc_start.configure(state="normal"),
+                            self.btn_tc_cancel.configure(state="disabled"),
+                        ),
+                    )
+
+            threading.Thread(target=cd_worker, daemon=True).start()
+            return
+
+        ext = f".{fmt}"
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
 

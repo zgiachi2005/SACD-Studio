@@ -18,7 +18,7 @@ import urllib.request
 import zipfile
 from typing import Dict, List, Optional, Tuple
 
-APP_VERSION = "1.40"
+APP_VERSION = "1.50"
 GITHUB_REPO = "zgiachi2005/SACD-Studio"
 
 DEFAULT_SETTINGS = {

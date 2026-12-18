@@ -13,13 +13,14 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Generator, Iterator, List, Optional, Tuple
 
 import numpy as np
 
 from sacd_studio.core.cue_utils import parse_cue_sheet
 from sacd_studio.dsp.loudness import scan_audio_loudness
 from sacd_studio.dsp.mastering import (
+    StreamingPreSdmLimiter,
     apply_gain_db,
     apply_pre_sdm_limiter,
     compute_target_lufs_gain_db,
@@ -1540,6 +1541,625 @@ def _write_dsd64_dsf_from_track(trk: DsdTrack, out_path: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as f:
         f.write(dsd_hdr + fmt_hdr + data_hdr + payload + id3)
+
+
+class StreamingPolyphaseUpsampler8x:
+    """Stateful 8x windowed-sinc polyphase FIR upsampler matching `_polyphase_upsample_8x`."""
+
+    def __init__(self, half_taps: int = 16, window: str = "kaiser", beta: float = 9.0):
+        self.up = 8
+        self.half_taps = max(1, int(half_taps))
+        n_taps = 2 * self.half_taps * self.up + 1
+        k = np.arange(n_taps, dtype=np.float64) - self.half_taps * self.up
+        win = np.kaiser(n_taps, float(beta)) if window == "kaiser" else np.blackman(n_taps)
+        h = np.sinc(k / self.up) * win
+        self._branches: List[np.ndarray] = []
+        for phase in range(self.up):
+            taps = h[phase:: self.up].copy()
+            taps /= np.sum(taps)
+            self._branches.append(taps)
+        self._buf: Optional[np.ndarray] = None
+        self._started = False
+
+    def reset(self) -> None:
+        self._buf = None
+        self._started = False
+
+    def process_chunk(self, sig: np.ndarray, is_last: bool = False) -> np.ndarray:
+        arr = np.asarray(sig, dtype=np.float64).ravel()
+        h = self.half_taps
+
+        if arr.size > 0:
+            if not self._started:
+                left = np.repeat(arr[0], h)
+                self._buf = np.concatenate([left, arr])
+                self._started = True
+            elif self._buf is not None:
+                self._buf = np.concatenate([self._buf, arr])
+            else:
+                self._buf = arr.copy()
+
+        if self._buf is None or self._buf.size == 0:
+            return np.empty(0, dtype=np.float64)
+
+        if is_last:
+            padded = np.concatenate([self._buf, np.repeat(self._buf[-1], h)])
+            emit_n = padded.size - 2 * h
+            self._buf = None
+            self._started = False
+        else:
+            if self._buf.size <= 2 * h:
+                return np.empty(0, dtype=np.float64)
+            padded = self._buf
+            emit_n = padded.size - 2 * h
+            self._buf = padded[emit_n:].copy()
+
+        if emit_n <= 0:
+            return np.empty(0, dtype=np.float64)
+
+        out = np.empty((emit_n, self.up), dtype=np.float64)
+        for phase, taps in enumerate(self._branches):
+            out[:, phase] = np.convolve(padded, taps, mode="valid")[:emit_n]
+        return out.ravel()
+
+
+class StreamingDsdModulator:
+    """Stateful chunked 8x upsampler + sigma-delta modulator keeping RAM strictly bounded."""
+
+    def __init__(
+        self,
+        channels: int,
+        sdm_order: str = "5th",
+        sdm_dither: str = "tpdf",
+        dsd_preset: str = "balanced",
+        sdm_states: Optional[list] = None,
+        custom_profile: Optional[dict] = None,
+        workers: int = 0,
+    ):
+        self.channels = max(1, int(channels))
+        self.preset = DSD_PRESETS.get((dsd_preset or "balanced").strip().lower(), DSD_PRESETS["balanced"])
+        self.order_mode = SDM_ORDER_MAP.get((sdm_order or "5th").strip().lower(), 0)
+        self.dither_mode = SDM_DITHER_MAP.get((sdm_dither or "tpdf").strip().lower(), 0)
+        self.sdm5 = _load_sdm5_dll()
+        self.use_custom = bool(custom_profile is not None and self.sdm5 is not None and _SDM_HAS_CUSTOM)
+        self.eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+        self._chunk_pcm = 352800
+
+        self._c_arr = None
+        self._g_arr = None
+        self._c_order = 5
+        self._c_clamp = 3.5
+        if self.use_custom and custom_profile is not None:
+            self._c_order = int(custom_profile["order"])
+            self._c_clamp = float(custom_profile.get("clamp", 3.5))
+            c_list = [float(v) for v in custom_profile["c"][: self._c_order]]
+            g_list = [float(v) for v in custom_profile.get("g", [])[: self._c_order // 2]]
+            if not g_list:
+                g_list = [0.0]
+            self._c_arr = (ctypes.c_double * self._c_order)(*c_list)
+            self._g_arr = (ctypes.c_double * len(g_list))(*g_list)
+
+        if sdm_states is not None and len(sdm_states) == self.channels:
+            self.sdm_states = sdm_states
+        elif self.sdm5 is not None and _SDM_HAS_EX:
+            self.sdm_states = []
+            for c in range(self.channels):
+                st = _SdmStateEx()
+                self.sdm5.sdm_init(ctypes.byref(st), 42 + c)
+                self.sdm_states.append(st)
+        elif self.sdm5 is not None:
+            self.sdm_states = []
+            for c in range(self.channels):
+                st = _Sdm5State()
+                self.sdm5.sdm5_init(ctypes.byref(st), 42 + c)
+                self.sdm_states.append(st)
+        else:
+            self.sdm_states = [0.0] * self.channels
+
+        self._rngs = [np.random.default_rng(42 + c) for c in range(self.channels)]
+        self.upsamplers = [
+            StreamingPolyphaseUpsampler8x(
+                half_taps=self.preset["half_taps"],
+                window=self.preset["window"],
+                beta=self.preset["beta"],
+            )
+            for _ in range(self.channels)
+        ]
+
+    def reset_upsamplers(self) -> None:
+        for u in self.upsamplers:
+            u.reset()
+
+    def _run_channel(self, c: int, ch_sig: np.ndarray, is_last: bool) -> bytes:
+        n_frames = ch_sig.shape[0]
+        out_buf = bytearray()
+        upsampler = self.upsamplers[c]
+        steps: List[Tuple[np.ndarray, bool]] = []
+        if n_frames == 0:
+            if is_last:
+                steps.append((np.empty(0, dtype=np.float32), True))
+        else:
+            for start in range(0, n_frames, self._chunk_pcm):
+                end = min(n_frames, start + self._chunk_pcm)
+                steps.append((ch_sig[start:end], is_last and (end >= n_frames)))
+
+        for seg, seg_last in steps:
+            up = upsampler.process_chunk(seg, is_last=seg_last)
+            n_up = (len(up) // 8) * 8
+            if n_up == 0:
+                del up
+                continue
+            if n_up != len(up):
+                up = up[:n_up]
+            if self.sdm5 is not None:
+                up = np.ascontiguousarray(up, dtype=np.float64)
+                out_arr = np.empty(n_up // 8, dtype=np.uint8)
+                st = self.sdm_states[c]
+                if self.use_custom:
+                    self.sdm5.sdm_modulate_custom(
+                        ctypes.byref(st),
+                        up.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        n_up,
+                        self._c_order,
+                        self._c_arr,
+                        self._g_arr,
+                        self._c_clamp,
+                        self.dither_mode,
+                    )
+                elif _SDM_HAS_EX:
+                    self.sdm5.sdm_modulate_ex(
+                        ctypes.byref(st),
+                        up.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        n_up,
+                        self.order_mode,
+                        self.dither_mode,
+                    )
+                else:
+                    self.sdm5.sdm5_modulate(
+                        ctypes.byref(st),
+                        up.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                        out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        n_up,
+                    )
+                out_buf.extend(out_arr.tobytes())
+                del up, out_arr
+            else:
+                rng = self._rngs[c]
+                carry = float(self.sdm_states[c])
+                if self.dither_mode == 3:
+                    dither = 0.0
+                elif self.dither_mode == 1:
+                    dither = (rng.random(n_up) - 0.5) * 0.0024
+                else:
+                    dither = (rng.random(n_up) - rng.random(n_up)) * 0.002
+                np.clip(up + dither, -0.5, 0.5, out=up)
+                s = np.cumsum(up * 0.5 + 0.5) + carry
+                fl = np.floor(s)
+                prev_fl = np.empty_like(fl)
+                prev_fl[0] = np.floor(carry)
+                prev_fl[1:] = fl[:-1]
+                bits = (fl > prev_fl).astype(np.uint8)
+                self.sdm_states[c] = float(s[-1] - fl[-1])
+                out_buf.extend(np.packbits(bits, bitorder="big").tobytes())
+                del up, s, fl, prev_fl, bits
+
+        return bytes(out_buf)
+
+    def process_chunk(self, samples_f32: np.ndarray, is_last: bool = False) -> List[bytes]:
+        arr = np.asarray(samples_f32, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        n_frames, ch = arr.shape
+        if ch != self.channels:
+            raise ValueError(f"Expected {self.channels} channels, got {ch}.")
+        if n_frames == 0 and not is_last:
+            return [b"" for _ in range(self.channels)]
+
+        if self.sdm5 is not None and ch > 1 and n_frames >= 35280 and self.eff_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(ch, self.eff_workers)) as pool:
+                return list(pool.map(lambda c: self._run_channel(c, arr[:, c], is_last), range(ch)))
+        return [self._run_channel(c, arr[:, c], is_last) for c in range(ch)]
+
+
+def _read_exact(stream, n_bytes: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n_bytes:
+        part = stream.read(n_bytes - len(buf))
+        if not part:
+            break
+        buf.extend(part)
+    return bytes(buf)
+
+
+def iter_pcm_float32_chunks(
+    path: str,
+    channels: int,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    dsd_preset: str = "balanced",
+    downmix_stereo: bool = False,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    hdcd_mode: str = "off",
+    deemphasis: bool = False,
+    gain_db: float = 0.0,
+    pre_sdm_limiter: str = "off",
+    chunk_sec: float = 2.0,
+    cancel_event=None,
+) -> Generator[Tuple[np.ndarray, bool], None, None]:
+    """Stream decoded 352.8 kHz float32 chunks `(chunk, is_last)` from FFmpeg with mastering DSP."""
+    import threading
+
+    ffmpeg = _find_ffmpeg_tool("ffmpeg")
+    preset_key = (dsd_preset or "balanced").strip().lower()
+    preset = DSD_PRESETS.get(preset_key, DSD_PRESETS["balanced"])
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    cmd = [ffmpeg, "-v", "error"]
+    if start_sec > 0:
+        cmd += ["-ss", f"{start_sec:.6f}"]
+    if end_sec is not None:
+        cmd += ["-to", f"{end_sec:.6f}"]
+    cmd += ["-i", path]
+
+    af_steps: List[str] = []
+    if should_apply_hdcd(path, hdcd_mode, ffmpeg_path=ffmpeg):
+        af_steps.append("hdcd=disable_autoconvert=0")
+    if dc_block:
+        af_steps.append("highpass=f=4:p=1")
+    if _ffmpeg_has_soxr(ffmpeg):
+        af_steps.append(f"aresample=resampler=soxr:precision={preset['soxr_prec']}:osr=352800")
+    else:
+        af_steps.append(f"aresample=filter_size={preset['aresample_taps']}:phase_shift=10:cutoff=0.95:osr=352800")
+    if deemphasis:
+        af_steps.append(deemphasis_ffmpeg_filter(352800.0))
+
+    cmd += ["-af", ",".join(af_steps), "-ac", str(channels), "-ar", "352800", "-f", "f32le", "pipe:1"]
+    chunk_frames = max(4096, int(round(max(0.1, float(chunk_sec)) * 352800)))
+    bytes_per_chunk = chunk_frames * channels * 4
+    limiter = StreamingPreSdmLimiter(mode=pre_sdm_limiter, sample_rate=352800) if (pre_sdm_limiter or "off").strip().lower() != "off" else None
+    cmap = (channel_map or "default").strip().lower()
+
+    def _transform_chunk(raw_b: bytes) -> Optional[np.ndarray]:
+        samples = np.frombuffer(raw_b, dtype="<f4")
+        n_frames = len(samples) // channels
+        if n_frames == 0:
+            return None
+        arr = samples[: n_frames * channels].reshape(n_frames, channels).copy()
+        if cmap == "swap_lr" and channels >= 2:
+            order_idx = list(range(channels))
+            order_idx[0], order_idx[1] = 1, 0
+            arr = arr[:, order_idx]
+        elif cmap in ("itu_to_smpte", "smpte_to_itu") and channels == 6:
+            arr = arr[:, [0, 1, 4, 5, 2, 3]]
+        if downmix_stereo and channels > 2:
+            if channels >= 6:
+                fl = 0.5000 * arr[:, 0] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 4]
+                fr = 0.5000 * arr[:, 1] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 5]
+                arr = np.column_stack([fl, fr]).astype(np.float32)
+            elif channels == 5:
+                fl = 0.5000 * arr[:, 0] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 3]
+                fr = 0.5000 * arr[:, 1] + 0.353553 * arr[:, 2] + 0.353553 * arr[:, 4]
+                arr = np.column_stack([fl, fr]).astype(np.float32)
+            elif channels == 4:
+                fl = 0.5858 * arr[:, 0] + 0.4142 * arr[:, 2]
+                fr = 0.5858 * arr[:, 1] + 0.4142 * arr[:, 3]
+                arr = np.column_stack([fl, fr]).astype(np.float32)
+            else:
+                arr = arr[:, :2].copy()
+        if phase_invert:
+            arr = -arr
+        if gain_db and abs(float(gain_db)) > 1e-6:
+            arr = apply_gain_db(arr, float(gain_db))
+        return arr
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creation_flags)
+    stderr_chunks: List[bytes] = []
+
+    def _drain_stderr():
+        assert proc.stderr is not None
+        while True:
+            data = proc.stderr.read(4096)
+            if not data:
+                break
+            stderr_chunks.append(data)
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    yielded_any = False
+    completed_ok = False
+    try:
+        assert proc.stdout is not None
+        pending_arr: Optional[np.ndarray] = None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            raw_b = _read_exact(proc.stdout, bytes_per_chunk)
+            if not raw_b:
+                break
+            arr = _transform_chunk(raw_b)
+            if arr is None:
+                continue
+            if pending_arr is not None:
+                out = limiter.process_chunk(pending_arr, is_last=False) if limiter is not None else pending_arr
+                if out.shape[0] > 0:
+                    yielded_any = True
+                    yield out, False
+            pending_arr = arr
+
+        if pending_arr is not None:
+            out = limiter.process_chunk(pending_arr, is_last=True) if limiter is not None else pending_arr
+            yielded_any = True
+            yield out, True
+
+        proc.wait()
+        err_thread.join(timeout=2.0)
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if proc.returncode != 0:
+            err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg decode failed for '{os.path.basename(path)}': {err_txt}")
+        if not yielded_any:
+            raise ValueError(f"Decoded 0 audio samples from '{os.path.basename(path)}'.")
+        completed_ok = True
+    finally:
+        if not completed_ok and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        if proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+
+
+def iter_dsf_planar_chunks(
+    path: str,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    chunk_blocks: int = 256,
+) -> Iterator[List[bytes]]:
+    """Stream MSB-first planar DSD byte chunks `[ch0, ..., chN]` from a DSF file."""
+    with open(path, "rb") as f:
+        header = f.read(28)
+        if header[:4] != b"DSD ":
+            raise ValueError(f"Not a valid DSF file: {path}")
+        if f.read(4) != b"fmt ":
+            raise ValueError(f"Missing 'fmt ' chunk in DSF: {path}")
+        fmt_size = struct.unpack("<Q", f.read(8))[0]
+        fmt_data = f.read(fmt_size - 12)
+        (_fv, _fi, _ct, channels, sample_rate, bits_per_sample, sample_count, block_size_per_ch, _res) = struct.unpack(
+            "<IIIIIIQII", fmt_data[:40]
+        )
+        if sample_rate not in _SUPPORTED_DSD_RATES:
+            raise ValueError(f"Unsupported DSD sample rate {sample_rate} Hz (expected DSD64/128/256/512)")
+        if bits_per_sample != 1:
+            raise ValueError(f"Expected 1-bit DSD, got {bits_per_sample}-bit")
+        if f.read(4) != b"data":
+            raise ValueError(f"Missing 'data' chunk in DSF: {path}")
+        data_size = struct.unpack("<Q", f.read(8))[0] - 12
+        data_start = f.tell()
+
+        total_bytes_per_ch = (sample_count + 7) // 8
+        stride = block_size_per_ch * channels
+        if stride <= 0:
+            raise ValueError(f"Invalid DSF block size in {path}")
+        total_blocks_in_file = data_size // stride
+        b_start = max(0, int(round(max(0.0, float(start_sec)) * sample_rate / 8.0)))
+        b_end = total_bytes_per_ch if end_sec is None else min(total_bytes_per_ch, max(b_start, int(round(float(end_sec) * sample_rate / 8.0))))
+        if b_end <= b_start:
+            return
+
+        start_block = b_start // block_size_per_ch
+        end_block = min(total_blocks_in_file, (b_end + block_size_per_ch - 1) // block_size_per_ch)
+        f.seek(data_start + start_block * stride)
+
+        pos_ch = start_block * block_size_per_ch
+        blk_step = max(1, int(chunk_blocks))
+        cur_block = start_block
+        while cur_block < end_block:
+            read_blocks = min(blk_step, end_block - cur_block)
+            raw = f.read(read_blocks * stride)
+            if not raw:
+                break
+            actual_blocks = len(raw) // stride
+            if actual_blocks == 0:
+                break
+            ch_bufs = [bytearray() for _ in range(channels)]
+            for bi in range(actual_blocks):
+                base = bi * stride
+                for c in range(channels):
+                    s_off = base + c * block_size_per_ch
+                    ch_bufs[c].extend(raw[s_off : s_off + block_size_per_ch].translate(_BIT_REV))
+            blk_bytes = actual_blocks * block_size_per_ch
+            trim_l = max(0, b_start - pos_ch)
+            trim_r = min(blk_bytes, b_end - pos_ch)
+            if trim_r > trim_l:
+                yield [bytes(buf[trim_l:trim_r]) for buf in ch_bufs]
+            pos_ch += blk_bytes
+            cur_block += actual_blocks
+
+
+def iter_dff_planar_chunks(
+    path: str,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    chunk_bytes: int = 4 * 1024 * 1024,
+) -> Iterator[List[bytes]]:
+    """Stream MSB-first planar DSD byte chunks `[ch0, ..., chN]` from an uncompressed DFF file."""
+    with open(path, "rb") as f:
+        if f.read(4) != b"FRM8":
+            raise ValueError(f"Not a valid DFF (DSDIFF) file: {path}")
+        _form_size = struct.unpack(">Q", f.read(8))[0]
+        if f.read(4) != b"DSD ":
+            raise ValueError(f"Not a DSDIFF file: {path}")
+        channels = 2
+        sample_rate = 2822400
+        dsd_offset = None
+        dsd_size = 0
+
+        while True:
+            hdr = f.read(12)
+            if len(hdr) < 12:
+                break
+            ck_id = hdr[:4]
+            ck_size = struct.unpack(">Q", hdr[4:12])[0]
+            if ck_id == b"PROP":
+                prop_end = f.tell() + ck_size
+                _prop_type = f.read(4)
+                while f.tell() < prop_end:
+                    sub_hdr = f.read(12)
+                    if len(sub_hdr) < 12:
+                        break
+                    sub_id = sub_hdr[:4]
+                    sub_size = struct.unpack(">Q", sub_hdr[4:12])[0]
+                    sub_data = f.read(sub_size)
+                    if sub_size % 2 == 1:
+                        f.read(1)
+                    if sub_id == b"FS  ":
+                        sample_rate = struct.unpack(">I", sub_data[:4])[0]
+                    elif sub_id == b"CHNL":
+                        channels = struct.unpack(">H", sub_data[:2])[0]
+                    elif sub_id == b"CMPR" and sub_data[:4] != b"DSD ":
+                        raise ValueError("Compressed DST DFF is not supported; use uncompressed DSD.")
+            elif ck_id == b"DSD ":
+                dsd_offset = f.tell()
+                dsd_size = ck_size
+                f.seek(ck_size + (ck_size % 2), os.SEEK_CUR)
+            else:
+                f.seek(ck_size + (ck_size % 2), os.SEEK_CUR)
+
+        if sample_rate not in _SUPPORTED_DSD_RATES:
+            raise ValueError(f"Unsupported DSD sample rate {sample_rate} Hz (expected DSD64/128/256/512)")
+        if dsd_offset is None or channels <= 0:
+            return
+
+        total_bytes_per_ch = dsd_size // channels
+        b_start = max(0, int(round(max(0.0, float(start_sec)) * sample_rate / 8.0)))
+        b_end = total_bytes_per_ch if end_sec is None else min(total_bytes_per_ch, max(b_start, int(round(float(end_sec) * sample_rate / 8.0))))
+        if b_end <= b_start:
+            return
+
+        f.seek(dsd_offset + b_start * channels)
+        remaining = (b_end - b_start) * channels
+        step = max(channels, (int(chunk_bytes) // channels) * channels)
+        while remaining > 0:
+            to_read = min(step, remaining)
+            raw = f.read(to_read)
+            if not raw:
+                break
+            usable = (len(raw) // channels) * channels
+            if usable == 0:
+                break
+            yield [raw[:usable][c::channels] for c in range(channels)]
+            remaining -= len(raw)
+
+
+class StreamingDsfWriter:
+    """Incremental DSF file writer accepting MSB-first planar byte chunks."""
+
+    _DSF_BLOCK = 4096
+
+    def __init__(self, out_path: str, channels: int, sample_rate: int = 2822400):
+        self.out_path = out_path
+        self.channels = max(1, int(channels))
+        self.sample_rate = int(sample_rate)
+        self._ch_type = {2: 2, 4: 4, 5: 6, 6: 7}.get(self.channels, self.channels)
+        self._bufs = [bytearray() for _ in range(self.channels)]
+        self._written_bytes_per_ch = 0
+        self._data_payload_bytes = 0
+        self._total_bytes_per_ch = 0
+        self._f = None
+
+    def __enter__(self) -> "StreamingDsfWriter":
+        os.makedirs(os.path.dirname(os.path.abspath(self.out_path)), exist_ok=True)
+        self._f = open(self.out_path, "wb")
+        self._f.write(b"\x00" * (28 + 52 + 12))
+        return self
+
+    def write_planar(self, ch_chunks: List[bytes]) -> None:
+        if self._f is None:
+            raise RuntimeError("StreamingDsfWriter is not open.")
+        if not ch_chunks:
+            return
+        min_len = min(len(c) for c in ch_chunks[: self.channels])
+        if min_len == 0:
+            return
+        for c in range(self.channels):
+            self._bufs[c].extend(ch_chunks[c][:min_len].translate(_BIT_REV))
+        self._total_bytes_per_ch += min_len
+        blk = self._DSF_BLOCK
+        full_blocks = min(len(b) for b in self._bufs) // blk
+        if full_blocks > 0:
+            for bi in range(full_blocks):
+                s = bi * blk
+                e = s + blk
+                for c in range(self.channels):
+                    self._f.write(self._bufs[c][s:e])
+            cut = full_blocks * blk
+            for c in range(self.channels):
+                del self._bufs[c][:cut]
+            self._written_bytes_per_ch += cut
+            self._data_payload_bytes += cut * self.channels
+
+    def close(self) -> None:
+        if self._f is None:
+            return
+        try:
+            blk = self._DSF_BLOCK
+            rem = max(len(b) for b in self._bufs) if self._bufs else 0
+            if rem > 0:
+                padded = ((rem + blk - 1) // blk) * blk
+                ch_pad = [bytes(self._bufs[c]).ljust(padded, b"\x69") for c in range(self.channels)]
+                for off in range(0, padded, blk):
+                    for c in range(self.channels):
+                        self._f.write(ch_pad[c][off : off + blk])
+                self._written_bytes_per_ch += padded
+                self._data_payload_bytes += padded * self.channels
+                for b in self._bufs:
+                    b.clear()
+
+            data_sz = 12 + self._data_payload_bytes
+            total_sz = 28 + 52 + data_sz
+            sample_count = self._total_bytes_per_ch * 8
+            dsd_hdr = struct.pack("<4sQQQ", b"DSD ", 28, total_sz, 0)
+            fmt_hdr = struct.pack(
+                "<4sQIIIIIIQII",
+                b"fmt ",
+                52,
+                1,
+                0,
+                self._ch_type,
+                self.channels,
+                self.sample_rate,
+                1,
+                sample_count,
+                blk,
+                0,
+            )
+            data_hdr = struct.pack("<4sQ", b"data", data_sz)
+            self._f.seek(0)
+            self._f.write(dsd_hdr + fmt_hdr + data_hdr)
+        finally:
+            self._f.close()
+            self._f = None
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 def transcode_high_dsd_to_file(

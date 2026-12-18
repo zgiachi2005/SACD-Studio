@@ -26,6 +26,7 @@ from sacd_studio.services.tools_manager import (
 )
 from sacd_studio.services.watch_folder import WatchFolderService
 from sacd_studio.ui.dialogs import (
+    BurnDiscDialog,
     EditIsoMetadataDialog,
     EditTrackDialog,
     OnlineLookupDialog,
@@ -132,6 +133,9 @@ class SacdBuilderApp(
             self.var_hdcd_mode,
             self.var_deemph_mode,
             self.var_album_gain,
+            self.var_use_dst,
+            self.var_gapless,
+            self.var_crossfade,
         ):
             _dsp_v.trace_add("write", lambda *_a: self._update_dsp_pill() if hasattr(self, "lbl_dsp_pill") else None)
         self.var_status = tk.StringVar(value="Ready — Drop files/folders/.cue/.sacdproj here, or click + Add Files.")
@@ -143,6 +147,7 @@ class SacdBuilderApp(
         self.extracting = False
         self.ext_cancel = threading.Event()
         self.last_ext_dir = ""
+        self.last_ext_cd_cue = ""
         self.ext_loudness_map: dict = {}
         self.ext_album_rg_info = ""
 
@@ -166,6 +171,7 @@ class SacdBuilderApp(
         self.var_ext_target_lufs = tk.StringVar(value="Off")
         self.var_ext_lufs_mode = tk.StringVar(value="Album LUFS")
         self.var_ext_deemph = tk.BooleanVar(value=False)
+        self.var_ext_cd_dither = tk.StringVar(value="TPDF")
         self.var_ext_dsp_pill = tk.StringVar(value="DSD Direct (No PCM DSP)")
         for _ext_v in (
             self.var_ext_fmt,
@@ -180,6 +186,7 @@ class SacdBuilderApp(
             self.var_ext_target_lufs,
             self.var_ext_lufs_mode,
             self.var_ext_deemph,
+            self.var_ext_cd_dither,
         ):
             _ext_v.trace_add("write", lambda *_a: self._update_ext_dsp_pill() if hasattr(self, "lbl_ext_dsp_pill") else None)
         self.var_ext_info = tk.StringVar(value="Drop an SACD .iso file here or click Open SACD ISO...")
@@ -242,6 +249,7 @@ class SacdBuilderApp(
         self.transcode_items: List[dict] = []
         self.transcoding = False
         self.transcode_cancel = threading.Event()
+        self.last_tc_cd_cue = ""
         self.tc_custom_sdm_profile = self.custom_sdm_profile
         self.var_tc_outdir = tk.StringVar(value="")
         self.var_tc_fmt = tk.StringVar(value="DSF (.dsf)")
@@ -256,6 +264,9 @@ class SacdBuilderApp(
         self.var_tc_phase_invert = tk.BooleanVar(value=False)
         self.var_tc_ch_map = tk.StringVar(value="Default Layout")
         self.var_tc_gain = tk.StringVar(value="0 dB")
+        self.var_tc_cd_gain = tk.StringVar(value="+6 dB (SACD Ref)")
+        self.var_tc_cd_dither = tk.StringVar(value="TPDF")
+        self.var_tc_cd_clip_guard = tk.StringVar(value="Auto-Safe Gain (-0.1 dBTP)")
         self.var_tc_dsp_pill = tk.StringVar(value="")
         for _tc_v in (
             self.var_tc_fmt,
@@ -270,6 +281,9 @@ class SacdBuilderApp(
             self.var_tc_phase_invert,
             self.var_tc_ch_map,
             self.var_tc_gain,
+            self.var_tc_cd_gain,
+            self.var_tc_cd_dither,
+            self.var_tc_cd_clip_guard,
         ):
             _tc_v.trace_add("write", lambda *_a: self._update_tc_dsp_pill() if hasattr(self, "lbl_tc_dsp_pill") else None)
         self.var_tc_count = tk.StringVar(value="0 file(s) queued")
@@ -439,7 +453,7 @@ class SacdBuilderApp(
         sidebar = ctk.CTkFrame(self, width=222, fg_color=BG_SIDEBAR, corner_radius=0, border_width=0)
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
-        sidebar.rowconfigure(8, weight=1)
+        sidebar.rowconfigure(9, weight=1)
 
         div = ctk.CTkFrame(sidebar, width=1, fg_color=BORDER, corner_radius=0)
         div.place(relx=1.0, rely=0, relheight=1.0, anchor="ne")
@@ -512,9 +526,17 @@ class SacdBuilderApp(
         )
         self.nav_transcode.grid(row=7, column=0, sticky="ew", padx=12, pady=3)
 
+        self.nav_burn = ctk.CTkButton(
+            sidebar, text="  ◉   Burn Disc...", anchor="w", height=38, corner_radius=8,
+            fg_color="transparent", hover_color=BTN_SEC, text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            command=lambda: self._open_burn_dialog(),
+        )
+        self.nav_burn.grid(row=8, column=0, sticky="ew", padx=12, pady=(8, 3))
+
         # Bottom Project & Settings section
         proj_box = ctk.CTkFrame(sidebar, fg_color="transparent")
-        proj_box.grid(row=9, column=0, sticky="ew", padx=12, pady=(0, 18))
+        proj_box.grid(row=10, column=0, sticky="ew", padx=12, pady=(0, 18))
         self.lbl_proj_hdr = ctk.CTkLabel(
             proj_box, text="PROJECT & TOOLS", font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=TEXT_DIM
         )
@@ -612,15 +634,11 @@ class SacdBuilderApp(
             if is_exp:
                 self.meta_pub_cat_row.grid()
                 self.create_cp_row.grid()
-                self.sw_gapless.pack(side="left", padx=(0, 14))
-                self.xfade_wrap.pack(side="left")
                 if hasattr(self, "create_dsp_summary_row"):
                     self.create_dsp_summary_row.grid()
             else:
                 self.meta_pub_cat_row.grid_remove()
                 self.create_cp_row.grid_remove()
-                self.sw_gapless.pack_forget()
-                self.xfade_wrap.pack_forget()
                 if hasattr(self, "create_dsp_summary_row"):
                     self.create_dsp_summary_row.grid_remove()
 
@@ -632,6 +650,8 @@ class SacdBuilderApp(
                 self.ext_tpl_row.grid()
                 self.seg_ext_fmt.pack_forget()
                 self.opt_ext_fmt_expert.pack(side="left")
+                if self.var_ext_fmt.get() == "Audio CD":
+                    self.var_ext_fmt.set("Red Book Audio CD (16b/44.1k + CUE)")
                 self.sw_ext_embed_cue.pack(side="left", padx=(0, 10))
                 self.sw_ext_single.pack(side="left")
                 if hasattr(self, "ext_dsp_summary_row"):
@@ -642,6 +662,8 @@ class SacdBuilderApp(
                 self.ext_tpl_row.grid_remove()
                 self.opt_ext_fmt_expert.pack_forget()
                 self.seg_ext_fmt.pack(side="left")
+                if self.var_ext_fmt.get() == "Red Book Audio CD (16b/44.1k + CUE)":
+                    self.var_ext_fmt.set("Audio CD")
                 if self.var_ext_fmt.get() not in BASIC_EXT_FMTS:
                     self.var_ext_fmt.set("FLAC (24-bit)")
                 self.sw_ext_embed_cue.pack_forget()
@@ -672,6 +694,9 @@ class SacdBuilderApp(
 
     def _open_tools_settings(self):
         ToolsSettingsDialog(self, self)
+
+    def _open_burn_dialog(self, mode: str = "sacd_iso", source_path: str = ""):
+        BurnDiscDialog(self, initial_mode=mode, initial_path=source_path)
 
     def _bg_startup_update_check(self):
         def worker():

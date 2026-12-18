@@ -7,26 +7,37 @@ Supports:
 Generates a 2,048-byte/sector SACD ISO image from .dsf, .dff, or .wv tracks.
 """
 
+import gc
 import os
 import re
 import struct
 import subprocess
 import tempfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import List, Optional, Tuple
+from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 
 from sacd_studio.core.dsd_reader import (
     DsdTrack,
+    StreamingDsdModulator,
+    StreamingDsfWriter,
     _find_wvunpack,
     _measure_file_lufs,
     _write_dsd64_dsf_from_track,
+    iter_dff_planar_chunks,
+    iter_dsf_planar_chunks,
+    iter_pcm_float32_chunks,
     load_dsd_track,
     load_pcm_float32,
     modulate_pcm_to_dsd,
 )
-from sacd_studio.core.dst_encoder import encode_track_to_dst
+from sacd_studio.core.dst_encoder import (
+    encode_dsf_file_to_dst_dff,
+    encode_track_to_dst,
+    iter_dst_frames_from_dff,
+)
 from sacd_studio.dsp.loudness import LoudnessInfo, compute_album_lufs
 from sacd_studio.dsp.mastering import (
     compute_target_lufs_gain_db,
@@ -1485,6 +1496,943 @@ def _prepare_area(
     }
 
 
+class _StreamingPlainDsdSectorWriter:
+    """Incrementally packs MSB-first planar DSD64 byte chunks into 2048-byte SACD sectors on disk."""
+
+    def __init__(self, out_f, channels: int, is_multichannel: bool, start_frame_idx: int):
+        self.out_f = out_f
+        self.channels = max(1, int(channels))
+        self.is_multichannel = bool(is_multichannel)
+        self.start_frame_idx = int(start_frame_idx)
+        self.frames_per_unit = 1 if self.is_multichannel else 3
+        self.unit_bytes = DSD_FRAME_BYTES_PER_CH * self.frames_per_unit
+        self.frame_bytes = DSD_FRAME_BYTES_PER_CH * self.channels
+        self._bufs = [bytearray() for _ in range(self.channels)]
+        self.sectors_written = 0
+        self.frames_written = 0
+
+    def _interleave_one(self, ch_data: List[bytes], frame_offset: int) -> bytes:
+        ch = self.channels
+        s = frame_offset * DSD_FRAME_BYTES_PER_CH
+        e = s + DSD_FRAME_BYTES_PER_CH
+        interleaved = bytearray(DSD_FRAME_BYTES_PER_CH * ch)
+        for c in range(ch):
+            chunk = ch_data[c][s:e]
+            if len(chunk) < DSD_FRAME_BYTES_PER_CH:
+                chunk = chunk.ljust(DSD_FRAME_BYTES_PER_CH, b"\x69")
+            interleaved[c::ch] = chunk
+        return bytes(interleaved)
+
+    def _write_unit(self, ch_slice: List[bytes]) -> None:
+        base_idx = self.start_frame_idx + self.frames_written
+        if not self.is_multichannel:
+            f0 = self._interleave_one(ch_slice, 0)
+            f1 = self._interleave_one(ch_slice, 1)
+            f2 = self._interleave_one(ch_slice, 2)
+            tc0 = _frames_to_msf(base_idx)
+            tc1 = _frames_to_msf(base_idx + 1)
+            tc2 = _frames_to_msf(base_idx + 2)
+            buf = bytearray(14 * SECTOR_SIZE)
+            sectors = (
+                _make_audio_sector([(True, f0[0:2016])], [tc0]),
+                _make_audio_sector([(False, f0[2016:4032])], []),
+                _make_audio_sector([(False, f0[4032:6048])], []),
+                _make_audio_sector([(False, f0[6048:8064])], []),
+                _make_audio_sector([(False, f0[8064:9408]), (True, f1[0:672])], [tc1]),
+                _make_audio_sector([(False, f1[672:2688])], []),
+                _make_audio_sector([(False, f1[2688:4704])], []),
+                _make_audio_sector([(False, f1[4704:6720])], []),
+                _make_audio_sector([(False, f1[6720:8736])], []),
+                _make_audio_sector([(False, f1[8736:9408]), (True, f2[0:1344])], [tc2]),
+                _make_audio_sector([(False, f2[1344:3360])], []),
+                _make_audio_sector([(False, f2[3360:5376])], []),
+                _make_audio_sector([(False, f2[5376:7392])], []),
+                _make_audio_sector([(False, f2[7392:9408])], []),
+            )
+            for i, sec in enumerate(sectors):
+                buf[i * SECTOR_SIZE : (i + 1) * SECTOR_SIZE] = sec
+            self.out_f.write(buf)
+            self.sectors_written += 14
+            self.frames_written += 3
+        else:
+            data = self._interleave_one(ch_slice, 0)
+            tc = _frames_to_msf(base_idx)
+            off = 0
+            first = True
+            while off < self.frame_bytes:
+                chunk = data[off : off + SECTOR_AUDIO_BYTES]
+                self.out_f.write(_make_audio_sector([(first, chunk)], [tc] if first else []))
+                self.sectors_written += 1
+                off += len(chunk)
+                first = False
+            self.frames_written += 1
+
+    def write_planar(self, ch_chunks: List[bytes]) -> None:
+        if not ch_chunks:
+            return
+        min_len = min(len(c) for c in ch_chunks[: self.channels])
+        if min_len == 0:
+            return
+        for c in range(self.channels):
+            self._bufs[c].extend(ch_chunks[c][:min_len])
+        self._flush_complete()
+
+    def _flush_complete(self) -> None:
+        unit = self.unit_bytes
+        avail = min(len(b) for b in self._bufs)
+        full_units = avail // unit
+        if full_units <= 0:
+            return
+        for u in range(full_units):
+            s = u * unit
+            e = s + unit
+            ch_slice = [bytes(self._bufs[c][s:e]) for c in range(self.channels)]
+            self._write_unit(ch_slice)
+        cut = full_units * unit
+        for c in range(self.channels):
+            del self._bufs[c][:cut]
+
+    def finish(self, keep_carry: bool = False) -> Tuple[int, int, Optional[List[bytes]]]:
+        self._flush_complete()
+        min_rem = min(len(b) for b in self._bufs)
+        if min_rem == 0:
+            for b in self._bufs:
+                b.clear()
+            return self.sectors_written, self.frames_written, None
+        if keep_carry and self.sectors_written > 0:
+            carry = [bytes(self._bufs[c][:min_rem]) for c in range(self.channels)]
+            for b in self._bufs:
+                b.clear()
+            return self.sectors_written, self.frames_written, carry
+        unit = self.unit_bytes
+        padded_len = ((min_rem + unit - 1) // unit) * unit
+        ch_pad = [bytes(self._bufs[c][:min_rem]).ljust(padded_len, b"\x69") for c in range(self.channels)]
+        for off in range(0, padded_len, unit):
+            self._write_unit([c[off : off + unit] for c in ch_pad])
+        for b in self._bufs:
+            b.clear()
+        return self.sectors_written, self.frames_written, None
+
+
+def _pack_and_write_dst_frames_streaming(
+    out_f,
+    frame_iter: Iterator[bytes],
+    channels: int,
+    start_frame_idx: int,
+) -> Tuple[int, int]:
+    """Stream variable-length DST frames into 2048-byte SACD sectors with O(1) sector buffering."""
+    open_sectors: deque = deque()
+    frame_start_sec: dict = {}
+    frame_sector_counts: dict = {}
+    next_sec_idx = 0
+    sectors_written = 0
+    frame_count = 0
+
+    cur_packets: List[Tuple[bool, bytes]] = []
+    cur_frames: List[Tuple[int, int, int]] = []
+    cur_fidx: List[int] = []
+    cur_data_len = 0
+
+    def header_len(p_n: int, f_n: int) -> int:
+        return 1 + p_n * 2 + f_n * 4
+
+    def drain_ready() -> None:
+        nonlocal sectors_written
+        while open_sectors:
+            pkts, tcs, fidxs = open_sectors[0]
+            if not all(fi in frame_sector_counts for fi in fidxs):
+                break
+            open_sectors.popleft()
+            extras = [_dst_frame_extra_byte(frame_sector_counts.pop(fi), channels) for fi in fidxs]
+            out_f.write(_make_audio_sector(pkts, tcs, dst_encoded=True, frame_extra_bytes=extras))
+            sectors_written += 1
+
+    def flush_sector() -> None:
+        nonlocal cur_packets, cur_frames, cur_fidx, cur_data_len, next_sec_idx
+        if cur_packets:
+            open_sectors.append((cur_packets, cur_frames, cur_fidx))
+            next_sec_idx += 1
+            cur_packets = []
+            cur_frames = []
+            cur_fidx = []
+            cur_data_len = 0
+            drain_ready()
+
+    for fi, fdata in enumerate(frame_iter):
+        frame_count += 1
+        tc = _frames_to_msf(start_frame_idx + fi)
+        off = 0
+        first = True
+        end_sec_idx = next_sec_idx
+        while off < len(fdata):
+            next_p = len(cur_packets) + 1
+            next_f = len(cur_frames) + (1 if first else 0)
+            avail = SECTOR_SIZE - header_len(next_p, next_f) - cur_data_len
+            if next_p > 7 or next_f > 7 or avail < 16:
+                flush_sector()
+                continue
+            take = min(avail, len(fdata) - off, 2047)
+            chunk = fdata[off : off + take]
+            sec_idx = next_sec_idx
+            if first:
+                frame_start_sec[fi] = sec_idx
+                cur_frames.append(tc)
+                cur_fidx.append(fi)
+            cur_packets.append((first, chunk))
+            cur_data_len += take
+            off += take
+            first = False
+            end_sec_idx = sec_idx
+            if off < len(fdata):
+                flush_sector()
+        if fi in frame_start_sec:
+            s_idx = frame_start_sec.pop(fi)
+            frame_sector_counts[fi] = end_sec_idx - s_idx + 1
+        drain_ready()
+
+    flush_sector()
+    drain_ready()
+    return sectors_written, frame_count
+
+
+def _stream_area_to_iso(
+    out_f,
+    tracks: List[DsdTrack],
+    is_multichannel: bool,
+    toc1_lsn: int,
+    album_artist: str,
+    step_offset: int,
+    total_steps: int,
+    progress_cb=None,
+    use_dst: bool = False,
+    cancel_event=None,
+    gapless: bool = True,
+    crossfade_sec: float = 0.0,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    workers: int = 0,
+    pre_sdm_limiter: str = "off",
+    hdcd_mode: str = "off",
+    deemphasis_mode: str = "off",
+    target_lufs: Optional[float] = None,
+    lufs_mode: str = "album",
+    precomputed_gains: Optional[List[float]] = None,
+    gain_db: float = 0.0,
+    auto_headroom: bool = False,
+    pcm_gain_db: float = 0.0,
+    force_downmix_stereo: bool = False,
+) -> dict:
+    """Stream an entire SACD area (Stereo or Multichannel) directly into `out_f` with bounded RAM."""
+    src_channels = tracks[0].channels
+    for t in tracks:
+        if t.channels != src_channels:
+            raise ValueError(
+                f"All tracks in an area must have the same channel count "
+                f"(expected {src_channels}ch, got {t.channels}ch in '{t.title}')."
+            )
+    out_channels = 2 if (force_downmix_stereo and src_channels > 2) else src_channels
+    eff_mch = False if force_downmix_stereo else is_multichannel
+
+    dummy_toc = _build_area_toc(
+        eff_mch,
+        out_channels,
+        toc1_lsn + AREA_TOC_SECTORS,
+        tracks,
+        [0] * len(tracks),
+        [1] * len(tracks),
+        [1] * len(tracks),
+        album_artist,
+        use_dst=use_dst,
+    )
+    toc_sectors = len(dummy_toc) // SECTOR_SIZE
+    audio_start_lsn = toc1_lsn + toc_sectors
+
+    # Reserve TOC1 placeholder sectors at toc1_lsn
+    out_f.seek(toc1_lsn * SECTOR_SIZE)
+    out_f.write(b"\x00" * (toc_sectors * SECTOR_SIZE))
+
+    track_lsns: List[int] = []
+    track_sector_lens: List[int] = []
+    track_frames: List[int] = []
+    track_start_frames: List[int] = []
+    track_active_frames: List[int] = []
+
+    cur_lsn = audio_start_lsn
+    cur_frame = 0
+    area_label = f"{out_channels}ch" if eff_mch else ("BS.775 Stereo" if force_downmix_stereo else "Stereo")
+    mode_label = "DST-encoding" if use_dst else "Streaming"
+    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
+
+    track_gains = (
+        precomputed_gains
+        if precomputed_gains is not None
+        else _compute_area_lufs_gains(
+            tracks,
+            target_lufs=target_lufs,
+            lufs_mode=lufs_mode,
+            dc_block=dc_block,
+            hdcd_mode=hdcd_mode,
+            deemphasis_mode=deemphasis_mode,
+            workers=eff_workers,
+            progress_cb=progress_cb,
+            step_offset=step_offset,
+            total_steps=total_steps,
+            cancel_event=cancel_event,
+            gain_db=gain_db,
+            auto_headroom=auto_headroom,
+            pcm_gain_db=pcm_gain_db,
+        )
+    )
+
+    pcm_sdm_states = None
+    pending_pcm: Optional[Tuple[int, np.ndarray]] = None
+    carry_ch: Optional[List[bytes]] = None
+    unit_bytes = DSD_FRAME_BYTES_PER_CH * (3 if (not use_dst and not eff_mch) else 1)
+
+    def _record_meta(slen: int, fcnt: int, pregap_frames: int) -> None:
+        nonlocal cur_lsn, cur_frame
+        track_lsns.append(cur_lsn)
+        track_sector_lens.append(slen)
+        track_frames.append(fcnt)
+        track_start_frames.append(cur_frame + pregap_frames)
+        track_active_frames.append(max(0, fcnt - pregap_frames))
+        cur_lsn += slen
+        cur_frame += fcnt
+
+    def _can_stream_plain_dsd64(trk: DsdTrack, trk_gain: float, trk_deemph: bool) -> bool:
+        if trk.channel_data or trk.iso_source_path or force_downmix_stereo:
+            return False
+        ext = os.path.splitext(trk.source_path or "")[1].lower()
+        if ext not in (".dsf", ".dff"):
+            return False
+        if trk.sample_rate != 2822400:
+            return False
+        return not bool(
+            dc_block
+            or phase_invert
+            or (channel_map or "default") != "default"
+            or ((pre_sdm_limiter or "off").strip().lower() != "off")
+            or trk_deemph
+            or abs(float(trk_gain or 0.0)) > 1e-6
+        )
+
+    def _can_stream_pcm(trk: DsdTrack) -> bool:
+        if trk.channel_data or trk.iso_source_path:
+            return False
+        return _is_pcm_file(trk.source_path) and crossfade_sec <= 0.0
+
+    def _write_fallback_track_plain(active_trk: DsdTrack, keep_carry: bool) -> Tuple[int, int]:
+        ch_bufs = list(active_trk.channel_data)
+        writer = _StreamingPlainDsdSectorWriter(out_f, out_channels, eff_mch, cur_frame)
+        writer.write_planar(ch_bufs)
+        slen, fcnt, _ = writer.finish(keep_carry=keep_carry)
+        del ch_bufs, active_trk
+        return slen, fcnt
+
+    def _prepare_fallback_track(idx: int, trk: DsdTrack, trk_gain: float, trk_deemph: bool, pregap_frames: int) -> Tuple[str, object]:
+        nonlocal pcm_sdm_states, pending_pcm, carry_ch
+        trk_de_mode = "force" if trk_deemph else deemphasis_mode
+        active_trk: Optional[DsdTrack] = None
+        if not trk.channel_data:
+            if not trk.source_path and not trk.iso_source_path:
+                raise ValueError(f"Track '{trk.title}' has no audio data or source_path.")
+            if trk.iso_source_path:
+                pcm_sdm_states = None
+                if force_downmix_stereo:
+                    _k, loaded = _load_iso_source_track(trk, use_dst=False, workers=eff_workers)
+                    with tempfile.TemporaryDirectory(prefix="sacd_dmix_iso_") as tmp:
+                        tmp_dsf = os.path.join(tmp, "iso_mch.dsf")
+                        _write_dsd64_dsf_from_track(loaded, tmp_dsf)
+                        del loaded
+                        active_trk = load_dsd_track(
+                            tmp_dsf,
+                            sdm_order=sdm_order,
+                            sdm_dither=sdm_dither,
+                            dsd_preset=dsd_preset,
+                            custom_profile=custom_profile,
+                            downmix_stereo=True,
+                            dc_block=dc_block,
+                            phase_invert=phase_invert,
+                            channel_map=channel_map,
+                            workers=eff_workers,
+                            pre_sdm_limiter=pre_sdm_limiter,
+                            hdcd_mode="off",
+                            deemphasis_mode=trk_de_mode,
+                            gain_db=trk_gain,
+                        )
+                else:
+                    kind, payload = _load_iso_source_track(
+                        trk,
+                        use_dst=use_dst,
+                        sdm_order=sdm_order,
+                        sdm_dither=sdm_dither,
+                        dsd_preset=dsd_preset,
+                        custom_profile=custom_profile,
+                        dc_block=dc_block,
+                        phase_invert=phase_invert,
+                        channel_map=channel_map,
+                        workers=eff_workers,
+                        allow_dst_passthrough=(carry_ch is None),
+                        pre_sdm_limiter=pre_sdm_limiter,
+                        hdcd_mode=hdcd_mode,
+                        deemphasis_mode=trk_de_mode,
+                        gain_db=trk_gain,
+                    )
+                    if kind == "dst_frames":
+                        carry_ch = None
+                        return ("dst_frames", payload)
+                    active_trk = payload  # type: ignore[assignment]
+            elif _is_pcm_file(trk.source_path):
+                if pending_pcm is not None and pending_pcm[0] == idx:
+                    samples = pending_pcm[1]
+                    pending_pcm = None
+                else:
+                    samples = load_pcm_float32(
+                        trk.source_path,
+                        src_channels,
+                        start_sec=trk.start_sec,
+                        end_sec=trk.end_sec,
+                        dsd_preset=dsd_preset,
+                        downmix_stereo=force_downmix_stereo,
+                        dc_block=dc_block,
+                        phase_invert=phase_invert,
+                        channel_map=channel_map,
+                        hdcd_mode=hdcd_mode,
+                        deemphasis=trk_deemph,
+                        gain_db=trk_gain,
+                        pre_sdm_limiter=pre_sdm_limiter,
+                    )
+                if crossfade_sec > 0.0 and idx + 1 < len(tracks):
+                    nxt = tracks[idx + 1]
+                    if (
+                        not nxt.channel_data
+                        and not nxt.iso_source_path
+                        and _is_pcm_file(nxt.source_path)
+                        and (nxt.pregap_sec or 0.0) <= 0.0
+                    ):
+                        nxt_gain = track_gains[idx + 1] if (idx + 1) < len(track_gains) else 0.0
+                        nxt_deemph = _resolve_track_deemph(nxt, deemphasis_mode)
+                        nxt_samples = load_pcm_float32(
+                            nxt.source_path,
+                            src_channels,
+                            start_sec=nxt.start_sec,
+                            end_sec=nxt.end_sec,
+                            dsd_preset=dsd_preset,
+                            downmix_stereo=force_downmix_stereo,
+                            dc_block=dc_block,
+                            phase_invert=phase_invert,
+                            channel_map=channel_map,
+                            hdcd_mode=hdcd_mode,
+                            deemphasis=nxt_deemph,
+                            gain_db=nxt_gain,
+                            pre_sdm_limiter=pre_sdm_limiter,
+                        )
+                        cf_n = min(int(round(crossfade_sec * 352800)), len(samples) // 3, len(nxt_samples) // 3)
+                        if cf_n > 0:
+                            theta = np.linspace(0.0, np.pi * 0.5, cf_n, dtype=np.float32)[:, None]
+                            samples[-cf_n:] = samples[-cf_n:] * np.cos(theta) + nxt_samples[:cf_n] * np.sin(theta)
+                            nxt_samples = nxt_samples[cf_n:].copy()
+                        pending_pcm = (idx + 1, nxt_samples)
+                ch_data, pcm_sdm_states = modulate_pcm_to_dsd(
+                    samples,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    sdm_states=pcm_sdm_states if gapless else None,
+                    custom_profile=custom_profile,
+                    workers=eff_workers,
+                )
+                del samples
+                active_trk = DsdTrack(
+                    title=trk.title,
+                    channels=out_channels,
+                    sample_rate=2822400,
+                    sample_count=len(ch_data[0]) * 8 if ch_data else 0,
+                    channel_data=ch_data,
+                    artist=trk.artist,
+                    album=trk.album,
+                    album_artist=trk.album_artist,
+                    composer=trk.composer,
+                    songwriter=trk.songwriter,
+                    arranger=trk.arranger,
+                    isrc=trk.isrc,
+                    year=trk.year,
+                    genre=trk.genre,
+                    source_path=trk.source_path,
+                    pregap_sec=trk.pregap_sec,
+                )
+            else:
+                pcm_sdm_states = None
+                active_trk = load_dsd_track(
+                    trk.source_path,
+                    start_sec=trk.start_sec,
+                    end_sec=trk.end_sec,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    downmix_stereo=force_downmix_stereo,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=eff_workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode=hdcd_mode,
+                    deemphasis_mode=trk_de_mode,
+                    gain_db=trk_gain,
+                )
+        else:
+            pcm_sdm_states = None
+            has_ram_dsp = bool(
+                force_downmix_stereo
+                or dc_block
+                or phase_invert
+                or (channel_map or "default") != "default"
+                or ((pre_sdm_limiter or "off").strip().lower() != "off")
+                or trk_deemph
+                or abs(float(trk_gain or 0.0)) > 1e-6
+            )
+            if has_ram_dsp:
+                with tempfile.TemporaryDirectory(prefix="sacd_ramdsp_") as tmp:
+                    tmp_dsf = os.path.join(tmp, "ram.dsf")
+                    _write_dsd64_dsf_from_track(trk, tmp_dsf)
+                    active_trk = load_dsd_track(
+                        tmp_dsf,
+                        sdm_order=sdm_order,
+                        sdm_dither=sdm_dither,
+                        dsd_preset=dsd_preset,
+                        custom_profile=custom_profile,
+                        downmix_stereo=force_downmix_stereo,
+                        dc_block=dc_block,
+                        phase_invert=phase_invert,
+                        channel_map=channel_map,
+                        workers=eff_workers,
+                        pre_sdm_limiter=pre_sdm_limiter,
+                        hdcd_mode="off",
+                        deemphasis_mode=trk_de_mode,
+                        gain_db=trk_gain,
+                    )
+            else:
+                active_trk = DsdTrack(
+                    title=trk.title,
+                    channels=out_channels,
+                    sample_rate=trk.sample_rate,
+                    sample_count=trk.sample_count,
+                    channel_data=list(trk.channel_data),
+                    artist=trk.artist,
+                    album=trk.album,
+                    album_artist=trk.album_artist,
+                    composer=trk.composer,
+                    songwriter=trk.songwriter,
+                    arranger=trk.arranger,
+                    isrc=trk.isrc,
+                    year=trk.year,
+                    genre=trk.genre,
+                    source_path=trk.source_path,
+                    pregap_sec=trk.pregap_sec,
+                )
+
+        assert active_trk is not None
+        active_trk.title = trk.title
+        active_trk.artist = trk.artist
+        active_trk.album = trk.album
+        active_trk.album_artist = trk.album_artist
+        active_trk.composer = trk.composer
+        active_trk.songwriter = trk.songwriter
+        active_trk.arranger = trk.arranger
+        active_trk.isrc = trk.isrc
+        active_trk.year = trk.year
+        active_trk.genre = trk.genre
+        active_trk.source_path = trk.source_path
+        active_trk.pregap_sec = trk.pregap_sec
+
+        ch_bufs = list(active_trk.channel_data)
+        if pregap_frames > 0:
+            sil = b"\x69" * (pregap_frames * DSD_FRAME_BYTES_PER_CH)
+            ch_bufs = [sil + c for c in ch_bufs]
+            carry_ch = None
+        elif carry_ch is not None and len(carry_ch) == out_channels:
+            ch_bufs = [carry_ch[c] + ch_bufs[c] for c in range(out_channels)]
+            carry_ch = None
+
+        if gapless and idx + 1 < len(tracks) and (tracks[idx + 1].pregap_sec or 0.0) <= 0.0:
+            min_len = min(len(c) for c in ch_bufs)
+            aligned_len = (min_len // unit_bytes) * unit_bytes
+            if aligned_len >= unit_bytes:
+                carry_ch = [c[aligned_len:min_len] for c in ch_bufs]
+                ch_bufs = [c[:aligned_len] for c in ch_bufs]
+            else:
+                carry_ch = None
+        else:
+            carry_ch = None
+
+        active_trk.channel_data = ch_bufs
+        active_trk.sample_count = min(len(c) for c in ch_bufs) * 8 if ch_bufs else 0
+        return ("dsd_track", active_trk)
+
+    use_parallel_dst = bool(use_dst and eff_workers > 1 and len(tracks) > 1)
+    if use_parallel_dst:
+        with tempfile.TemporaryDirectory(prefix="sacd_pdst_") as tmp_dir:
+            def _stage_track_dst_input(idx: int, trk: DsdTrack) -> Tuple[str, str, int]:
+                nonlocal pcm_sdm_states, carry_ch
+                if cancel_event is not None and cancel_event.is_set():
+                    raise BuildCancelledError("Build cancelled by user.")
+                if progress_cb:
+                    progress_cb(step_offset + idx, total_steps, f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title}")
+                pregap_frames = max(0, int(round((trk.pregap_sec or 0.0) * 75.0)))
+                if pregap_frames > 0:
+                    pcm_sdm_states = None
+                trk_gain = track_gains[idx] if idx < len(track_gains) else 0.0
+                trk_deemph = _resolve_track_deemph(trk, deemphasis_mode)
+                keep_next = bool(gapless and idx + 1 < len(tracks) and (tracks[idx + 1].pregap_sec or 0.0) <= 0.0)
+
+                if _can_stream_pcm(trk) or _can_stream_plain_dsd64(trk, trk_gain, trk_deemph):
+                    in_dsf = os.path.join(tmp_dir, f"in_{idx:04d}.dsf")
+                    out_dff = os.path.join(tmp_dir, f"out_{idx:04d}.dff")
+                    bufs = [bytearray() for _ in range(out_channels)]
+                    with StreamingDsfWriter(in_dsf, out_channels, 2822400) as dw:
+                        if pregap_frames > 0:
+                            sil = b"\x69" * (pregap_frames * DSD_FRAME_BYTES_PER_CH)
+                            dw.write_planar([sil] * out_channels)
+                            carry_ch = None
+                        elif carry_ch is not None and len(carry_ch) == out_channels:
+                            for c in range(out_channels):
+                                bufs[c].extend(carry_ch[c])
+                            carry_ch = None
+
+                        def _push_chunk(ch_chunk: List[bytes]) -> None:
+                            mlen = min(len(c) for c in ch_chunk)
+                            if mlen == 0:
+                                return
+                            for c in range(out_channels):
+                                bufs[c].extend(ch_chunk[c][:mlen])
+                            avail = min(len(b) for b in bufs)
+                            aligned = (avail // unit_bytes) * unit_bytes
+                            if aligned > 0:
+                                dw.write_planar([bytes(bufs[c][:aligned]) for c in range(out_channels)])
+                                for c in range(out_channels):
+                                    del bufs[c][:aligned]
+
+                        if _can_stream_pcm(trk):
+                            mod = StreamingDsdModulator(
+                                channels=out_channels,
+                                sdm_order=sdm_order,
+                                sdm_dither=sdm_dither,
+                                dsd_preset=dsd_preset,
+                                sdm_states=pcm_sdm_states if gapless else None,
+                                custom_profile=custom_profile,
+                                workers=eff_workers,
+                            )
+                            for pcm_chunk, is_last in iter_pcm_float32_chunks(
+                                trk.source_path,
+                                src_channels,
+                                start_sec=trk.start_sec,
+                                end_sec=trk.end_sec,
+                                dsd_preset=dsd_preset,
+                                downmix_stereo=force_downmix_stereo,
+                                dc_block=dc_block,
+                                phase_invert=phase_invert,
+                                channel_map=channel_map,
+                                hdcd_mode=hdcd_mode,
+                                deemphasis=trk_deemph,
+                                gain_db=trk_gain,
+                                pre_sdm_limiter=pre_sdm_limiter,
+                                chunk_sec=2.0,
+                                cancel_event=cancel_event,
+                            ):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise BuildCancelledError("Build cancelled by user.")
+                                _push_chunk(mod.process_chunk(pcm_chunk, is_last=is_last))
+                                del pcm_chunk
+                            pcm_sdm_states = mod.sdm_states if gapless else None
+                        else:
+                            pcm_sdm_states = None
+                            ext = os.path.splitext(trk.source_path)[1].lower()
+                            it = (
+                                iter_dsf_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                                if ext == ".dsf"
+                                else iter_dff_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                            )
+                            for ch_chunk in it:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise BuildCancelledError("Build cancelled by user.")
+                                _push_chunk(ch_chunk)
+                                del ch_chunk
+
+                        rem = min(len(b) for b in bufs)
+                        if rem > 0:
+                            if keep_next and dw._total_bytes_per_ch > 0:
+                                carry_ch = [bytes(bufs[c][:rem]) for c in range(out_channels)]
+                            else:
+                                dw.write_planar([bytes(bufs[c][:rem]) for c in range(out_channels)])
+                                carry_ch = None
+                        else:
+                            carry_ch = None
+                    gc.collect()
+                    return ("dsf", in_dsf, pregap_frames)
+
+                kind, payload = _prepare_fallback_track(idx, trk, trk_gain, trk_deemph, pregap_frames)
+                if kind == "dst_frames":
+                    return ("dst_frames", payload, pregap_frames)  # type: ignore[return-value]
+                in_dsf = os.path.join(tmp_dir, f"in_{idx:04d}.dsf")
+                _write_dsd64_dsf_from_track(payload, in_dsf)  # type: ignore[arg-type]
+                del payload
+                gc.collect()
+                return ("dsf", in_dsf, pregap_frames)
+
+            # Bounded sliding window keeps disk & RAM modest while encoding tracks in parallel
+            window: List[Tuple[str, object, int, Optional[str]]] = []
+            with ThreadPoolExecutor(max_workers=min(eff_workers, len(tracks))) as pool:
+                for idx, trk in enumerate(tracks):
+                    st_kind, st_val, pg_f = _stage_track_dst_input(idx, trk)
+                    if st_kind == "dst_frames":
+                        window.append(("dst_frames", st_val, pg_f, None))
+                    else:
+                        in_dsf = str(st_val)
+                        out_dff = os.path.join(tmp_dir, f"out_{idx:04d}.dff")
+                        fut = pool.submit(encode_dsf_file_to_dst_dff, in_dsf, out_dff, trk.title)
+                        window.append(("future", fut, pg_f, in_dsf))
+                    while len(window) >= eff_workers:
+                        w_kind, w_obj, w_pg, w_in = window.pop(0)
+                        if w_kind == "dst_frames":
+                            slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, iter(w_obj), out_channels, cur_frame)  # type: ignore[arg-type]
+                        else:
+                            out_dff = w_obj.result()  # type: ignore[union-attr]
+                            slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, iter_dst_frames_from_dff(out_dff), out_channels, cur_frame)
+                            for p in (w_in, out_dff):
+                                if p and os.path.exists(p):
+                                    os.remove(p)
+                        _record_meta(slen, fcnt, w_pg)
+                        gc.collect()
+                while window:
+                    w_kind, w_obj, w_pg, w_in = window.pop(0)
+                    if w_kind == "dst_frames":
+                        slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, iter(w_obj), out_channels, cur_frame)  # type: ignore[arg-type]
+                    else:
+                        out_dff = w_obj.result()  # type: ignore[union-attr]
+                        slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, iter_dst_frames_from_dff(out_dff), out_channels, cur_frame)
+                        for p in (w_in, out_dff):
+                            if p and os.path.exists(p):
+                                os.remove(p)
+                    _record_meta(slen, fcnt, w_pg)
+                    gc.collect()
+    else:
+        for idx, trk in enumerate(tracks):
+            if cancel_event is not None and cancel_event.is_set():
+                raise BuildCancelledError("Build cancelled by user.")
+            if progress_cb:
+                progress_cb(step_offset + idx, total_steps, f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title}")
+            pregap_frames = max(0, int(round((trk.pregap_sec or 0.0) * 75.0)))
+            if pregap_frames > 0:
+                pcm_sdm_states = None
+            trk_gain = track_gains[idx] if idx < len(track_gains) else 0.0
+            trk_deemph = _resolve_track_deemph(trk, deemphasis_mode)
+            keep_next = bool(gapless and idx + 1 < len(tracks) and (tracks[idx + 1].pregap_sec or 0.0) <= 0.0)
+
+            if not use_dst and (_can_stream_pcm(trk) or _can_stream_plain_dsd64(trk, trk_gain, trk_deemph)):
+                writer = _StreamingPlainDsdSectorWriter(out_f, out_channels, eff_mch, cur_frame)
+                if pregap_frames > 0:
+                    sil = b"\x69" * (pregap_frames * DSD_FRAME_BYTES_PER_CH)
+                    writer.write_planar([sil] * out_channels)
+                    carry_ch = None
+                elif carry_ch is not None and len(carry_ch) == out_channels:
+                    writer.write_planar(carry_ch)
+                    carry_ch = None
+
+                if _can_stream_pcm(trk):
+                    mod = StreamingDsdModulator(
+                        channels=out_channels,
+                        sdm_order=sdm_order,
+                        sdm_dither=sdm_dither,
+                        dsd_preset=dsd_preset,
+                        sdm_states=pcm_sdm_states if gapless else None,
+                        custom_profile=custom_profile,
+                        workers=eff_workers,
+                    )
+                    for pcm_chunk, is_last in iter_pcm_float32_chunks(
+                        trk.source_path,
+                        src_channels,
+                        start_sec=trk.start_sec,
+                        end_sec=trk.end_sec,
+                        dsd_preset=dsd_preset,
+                        downmix_stereo=force_downmix_stereo,
+                        dc_block=dc_block,
+                        phase_invert=phase_invert,
+                        channel_map=channel_map,
+                        hdcd_mode=hdcd_mode,
+                        deemphasis=trk_deemph,
+                        gain_db=trk_gain,
+                        pre_sdm_limiter=pre_sdm_limiter,
+                        chunk_sec=2.0,
+                        cancel_event=cancel_event,
+                    ):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise BuildCancelledError("Build cancelled by user.")
+                        dsd_chunk = mod.process_chunk(pcm_chunk, is_last=is_last)
+                        writer.write_planar(dsd_chunk)
+                        del pcm_chunk, dsd_chunk
+                    pcm_sdm_states = mod.sdm_states if gapless else None
+                else:
+                    pcm_sdm_states = None
+                    ext = os.path.splitext(trk.source_path)[1].lower()
+                    it = (
+                        iter_dsf_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                        if ext == ".dsf"
+                        else iter_dff_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                    )
+                    for ch_chunk in it:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise BuildCancelledError("Build cancelled by user.")
+                        writer.write_planar(ch_chunk)
+                        del ch_chunk
+                slen, fcnt, carry_ch = writer.finish(keep_carry=keep_next)
+                _record_meta(slen, fcnt, pregap_frames)
+            elif use_dst and (_can_stream_pcm(trk) or _can_stream_plain_dsd64(trk, trk_gain, trk_deemph)):
+                with tempfile.TemporaryDirectory(prefix="sacd_sdst_") as tmp_dir:
+                    in_dsf = os.path.join(tmp_dir, "in.dsf")
+                    out_dff = os.path.join(tmp_dir, "out.dff")
+                    bufs = [bytearray() for _ in range(out_channels)]
+                    with StreamingDsfWriter(in_dsf, out_channels, 2822400) as dw:
+                        if pregap_frames > 0:
+                            sil = b"\x69" * (pregap_frames * DSD_FRAME_BYTES_PER_CH)
+                            dw.write_planar([sil] * out_channels)
+                            carry_ch = None
+                        elif carry_ch is not None and len(carry_ch) == out_channels:
+                            for c in range(out_channels):
+                                bufs[c].extend(carry_ch[c])
+                            carry_ch = None
+
+                        def _push_dst_chunk(ch_chunk: List[bytes]) -> None:
+                            mlen = min(len(c) for c in ch_chunk)
+                            if mlen == 0:
+                                return
+                            for c in range(out_channels):
+                                bufs[c].extend(ch_chunk[c][:mlen])
+                            avail = min(len(b) for b in bufs)
+                            aligned = (avail // unit_bytes) * unit_bytes
+                            if aligned > 0:
+                                dw.write_planar([bytes(bufs[c][:aligned]) for c in range(out_channels)])
+                                for c in range(out_channels):
+                                    del bufs[c][:aligned]
+
+                        if _can_stream_pcm(trk):
+                            mod = StreamingDsdModulator(
+                                channels=out_channels,
+                                sdm_order=sdm_order,
+                                sdm_dither=sdm_dither,
+                                dsd_preset=dsd_preset,
+                                sdm_states=pcm_sdm_states if gapless else None,
+                                custom_profile=custom_profile,
+                                workers=eff_workers,
+                            )
+                            for pcm_chunk, is_last in iter_pcm_float32_chunks(
+                                trk.source_path,
+                                src_channels,
+                                start_sec=trk.start_sec,
+                                end_sec=trk.end_sec,
+                                dsd_preset=dsd_preset,
+                                downmix_stereo=force_downmix_stereo,
+                                dc_block=dc_block,
+                                phase_invert=phase_invert,
+                                channel_map=channel_map,
+                                hdcd_mode=hdcd_mode,
+                                deemphasis=trk_deemph,
+                                gain_db=trk_gain,
+                                pre_sdm_limiter=pre_sdm_limiter,
+                                chunk_sec=2.0,
+                                cancel_event=cancel_event,
+                            ):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise BuildCancelledError("Build cancelled by user.")
+                                _push_dst_chunk(mod.process_chunk(pcm_chunk, is_last=is_last))
+                                del pcm_chunk
+                            pcm_sdm_states = mod.sdm_states if gapless else None
+                        else:
+                            pcm_sdm_states = None
+                            ext = os.path.splitext(trk.source_path)[1].lower()
+                            it = (
+                                iter_dsf_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                                if ext == ".dsf"
+                                else iter_dff_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                            )
+                            for ch_chunk in it:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise BuildCancelledError("Build cancelled by user.")
+                                _push_dst_chunk(ch_chunk)
+                                del ch_chunk
+
+                        rem = min(len(b) for b in bufs)
+                        if rem > 0:
+                            if keep_next and dw._total_bytes_per_ch > 0:
+                                carry_ch = [bytes(bufs[c][:rem]) for c in range(out_channels)]
+                            else:
+                                dw.write_planar([bytes(bufs[c][:rem]) for c in range(out_channels)])
+                                carry_ch = None
+                        else:
+                            carry_ch = None
+                    encode_dsf_file_to_dst_dff(in_dsf, out_dff, title=trk.title)
+                    slen, fcnt = _pack_and_write_dst_frames_streaming(
+                        out_f,
+                        iter_dst_frames_from_dff(out_dff),
+                        out_channels,
+                        cur_frame,
+                    )
+                _record_meta(slen, fcnt, pregap_frames)
+            else:
+                kind, payload = _prepare_fallback_track(idx, trk, trk_gain, trk_deemph, pregap_frames)
+                if kind == "dst_frames":
+                    slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, iter(payload), out_channels, cur_frame)  # type: ignore[arg-type]
+                elif use_dst:
+                    with tempfile.TemporaryDirectory(prefix="sacd_fdst_") as tmp_dir:
+                        in_dsf = os.path.join(tmp_dir, "in.dsf")
+                        out_dff = os.path.join(tmp_dir, "out.dff")
+                        _write_dsd64_dsf_from_track(payload, in_dsf)  # type: ignore[arg-type]
+                        encode_dsf_file_to_dst_dff(in_dsf, out_dff, title=trk.title)
+                        slen, fcnt = _pack_and_write_dst_frames_streaming(
+                            out_f,
+                            iter_dst_frames_from_dff(out_dff),
+                            out_channels,
+                            cur_frame,
+                        )
+                else:
+                    slen, fcnt = _write_fallback_track_plain(payload, keep_carry=False)  # type: ignore[arg-type]
+                del payload
+                _record_meta(slen, fcnt, pregap_frames)
+            gc.collect()
+
+    toc2_lsn = cur_lsn
+    area_toc = _build_area_toc(
+        eff_mch,
+        out_channels,
+        audio_start_lsn,
+        tracks,
+        track_lsns,
+        track_sector_lens,
+        track_frames,
+        album_artist,
+        use_dst=use_dst,
+        track_start_frames=track_start_frames,
+        track_active_frames=track_active_frames,
+    )
+    out_f.write(area_toc)
+    end_pos = out_f.tell()
+    out_f.seek(toc1_lsn * SECTOR_SIZE)
+    out_f.write(area_toc)
+    out_f.seek(end_pos)
+    next_lsn = toc2_lsn + toc_sectors
+    return {
+        "toc1_lsn": toc1_lsn,
+        "toc2_lsn": toc2_lsn,
+        "toc_sectors": toc_sectors,
+        "next_lsn": next_lsn,
+    }
+
+
 def build_sacd_iso(
     tracks: Optional[List[DsdTrack]] = None,
     output_iso_path: str = "",
@@ -1523,6 +2471,7 @@ def build_sacd_iso(
 ):
     """
     Build an SACD ISO from stereo tracks (`tracks`), multichannel tracks (`mch_tracks`), or both.
+    Streams tracks incrementally to disk so peak RAM stays bounded even on long multichannel albums.
     Supports DST compression, gapless authoring, PCM crossfades, INDEX 00 pre-gaps,
     custom SDM JSON profiles (orders 3-8), mastering DSP (Pre-SDM limiter/soft-clipper,
     HDCD decode, IEC 60908 de-emphasis, Target LUFS normalization, Album Gain / Peak-Safe Headroom,
@@ -1543,12 +2492,12 @@ def build_sacd_iso(
     if not stereo_list and not mch_list:
         raise ValueError("At least one stereo or multichannel DSD track is required.")
 
-    extra_downmix_steps = len(mch_list) if (auto_stereo_downmix and mch_list and not stereo_list) else 0
-    total_steps = len(stereo_list) + len(mch_list) + extra_downmix_steps * 2 + 1
+    do_auto_downmix = bool(auto_stereo_downmix and mch_list and not stereo_list)
+    total_steps = len(stereo_list) + len(mch_list) + (len(mch_list) if do_auto_downmix else 0) + 1
     step_cursor = 0
     mch_precomputed_gains: Optional[List[float]] = None
 
-    if auto_stereo_downmix and mch_list and not stereo_list:
+    if do_auto_downmix:
         if target_lufs is not None or auto_headroom or abs(float(gain_db or 0.0)) > 1e-6 or abs(float(pcm_gain_db or 0.0)) > 1e-6:
             mch_precomputed_gains = _compute_area_lufs_gains(
                 mch_list,
@@ -1566,110 +2515,138 @@ def build_sacd_iso(
                 auto_headroom=auto_headroom,
                 pcm_gain_db=pcm_gain_db,
             )
-        stereo_list = _make_downmixed_stereo_tracks(
-            mch_list,
-            progress_cb=progress_cb,
-            step_offset=0,
-            total_steps=total_steps,
-            cancel_event=cancel_event,
-            gapless=gapless,
-            sdm_order=sdm_order,
-            sdm_dither=sdm_dither,
-            dsd_preset=dsd_preset,
-            custom_profile=custom_profile,
-            dc_block=dc_block,
-            phase_invert=phase_invert,
-            channel_map=channel_map,
-            workers=workers,
-            pre_sdm_limiter=pre_sdm_limiter,
-            hdcd_mode=hdcd_mode,
-            deemphasis_mode=deemphasis_mode,
-            target_lufs=target_lufs,
-            lufs_mode=lufs_mode,
-            precomputed_gains=mch_precomputed_gains,
-            gain_db=gain_db,
-            auto_headroom=auto_headroom,
-            pcm_gain_db=pcm_gain_db,
-        )
-        step_cursor += len(mch_list)
+
+    out_dir = os.path.dirname(os.path.abspath(output_iso_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
 
     cur_lsn = AREA_TOC_START_LSN
     area1 = None
     area2 = None
+    completed_ok = False
+    try:
+        with open(output_iso_path, "wb") as out:
+            out.write(b"\x00" * (AREA_TOC_START_LSN * SECTOR_SIZE))
 
-    if stereo_list:
-        area1 = _prepare_area(
-            stereo_list, False, cur_lsn, album_artist, step_cursor, total_steps, progress_cb,
-            use_dst=use_dst, cancel_event=cancel_event, gapless=gapless,
-            crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
-            custom_profile=custom_profile, dc_block=dc_block, phase_invert=phase_invert,
-            channel_map=channel_map, workers=workers,
-            pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
-            target_lufs=target_lufs, lufs_mode=lufs_mode,
-            gain_db=gain_db, auto_headroom=auto_headroom, pcm_gain_db=pcm_gain_db,
-        )
-        cur_lsn = area1["next_lsn"]
-        step_cursor += len(stereo_list)
+            if stereo_list or do_auto_downmix:
+                area1 = _stream_area_to_iso(
+                    out,
+                    stereo_list if stereo_list else mch_list,
+                    False,
+                    cur_lsn,
+                    album_artist,
+                    step_cursor,
+                    total_steps,
+                    progress_cb=progress_cb,
+                    use_dst=use_dst,
+                    cancel_event=cancel_event,
+                    gapless=gapless,
+                    crossfade_sec=crossfade_sec,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode=hdcd_mode,
+                    deemphasis_mode=deemphasis_mode,
+                    target_lufs=target_lufs,
+                    lufs_mode=lufs_mode,
+                    precomputed_gains=mch_precomputed_gains if do_auto_downmix else None,
+                    gain_db=gain_db,
+                    auto_headroom=auto_headroom,
+                    pcm_gain_db=pcm_gain_db,
+                    force_downmix_stereo=do_auto_downmix,
+                )
+                cur_lsn = area1["next_lsn"]
+                step_cursor += len(stereo_list) if stereo_list else len(mch_list)
 
-    if mch_list:
-        area2 = _prepare_area(
-            mch_list, True, cur_lsn, album_artist, step_cursor, total_steps, progress_cb,
-            use_dst=use_dst, cancel_event=cancel_event, gapless=gapless,
-            crossfade_sec=crossfade_sec, sdm_order=sdm_order, sdm_dither=sdm_dither, dsd_preset=dsd_preset,
-            custom_profile=custom_profile, dc_block=dc_block, phase_invert=phase_invert,
-            channel_map=channel_map, workers=workers,
-            pre_sdm_limiter=pre_sdm_limiter, hdcd_mode=hdcd_mode, deemphasis_mode=deemphasis_mode,
-            target_lufs=target_lufs, lufs_mode=lufs_mode, precomputed_gains=mch_precomputed_gains,
-            gain_db=gain_db, auto_headroom=auto_headroom, pcm_gain_db=pcm_gain_db,
-        )
-        cur_lsn = area2["next_lsn"]
+            if mch_list:
+                area2 = _stream_area_to_iso(
+                    out,
+                    mch_list,
+                    True,
+                    cur_lsn,
+                    album_artist,
+                    step_cursor,
+                    total_steps,
+                    progress_cb=progress_cb,
+                    use_dst=use_dst,
+                    cancel_event=cancel_event,
+                    gapless=gapless,
+                    crossfade_sec=crossfade_sec,
+                    sdm_order=sdm_order,
+                    sdm_dither=sdm_dither,
+                    dsd_preset=dsd_preset,
+                    custom_profile=custom_profile,
+                    dc_block=dc_block,
+                    phase_invert=phase_invert,
+                    channel_map=channel_map,
+                    workers=workers,
+                    pre_sdm_limiter=pre_sdm_limiter,
+                    hdcd_mode=hdcd_mode,
+                    deemphasis_mode=deemphasis_mode,
+                    target_lufs=target_lufs,
+                    lufs_mode=lufs_mode,
+                    precomputed_gains=mch_precomputed_gains,
+                    gain_db=gain_db,
+                    auto_headroom=auto_headroom,
+                    pcm_gain_db=pcm_gain_db,
+                    force_downmix_stereo=False,
+                )
+                cur_lsn = area2["next_lsn"]
 
-    if cancel_event is not None and cancel_event.is_set():
-        raise BuildCancelledError("Build cancelled by user.")
+            if cancel_event is not None and cancel_event.is_set():
+                raise BuildCancelledError("Build cancelled by user.")
 
-    total_sectors = cur_lsn
-    if progress_cb:
-        progress_cb(total_steps - 1, total_steps, "Writing SACD ISO image...")
+            total_sectors = cur_lsn
+            if progress_cb:
+                progress_cb(total_steps - 1, total_steps, "Finalizing SACD ISO header...")
 
-    pvd = _build_iso9660_pvd(album_title, total_sectors)
-    term = _build_iso9660_terminator()
-    mtoc = _build_master_toc(
-        area1["toc1_lsn"] if area1 else 0,
-        area1["toc2_lsn"] if area1 else 0,
-        area1["toc_sectors"] if area1 else 0,
-        area2["toc1_lsn"] if area2 else 0,
-        area2["toc2_lsn"] if area2 else 0,
-        area2["toc_sectors"] if area2 else 0,
-        catalog,
-        year,
-        month,
-        day,
-        genre=genre,
-    )
-    mtext = _build_master_text(album_title, album_artist, publisher=publisher, copyright_str=copyright_str)
-    empty_mtext = b"SACDText" + b"\x00" * (SECTOR_SIZE - 8)
-    man_sec = b"SACD_Man" + b"\x00" * (SECTOR_SIZE - 8)
+            pvd = _build_iso9660_pvd(album_title, total_sectors)
+            term = _build_iso9660_terminator()
+            mtoc = _build_master_toc(
+                area1["toc1_lsn"] if area1 else 0,
+                area1["toc2_lsn"] if area1 else 0,
+                area1["toc_sectors"] if area1 else 0,
+                area2["toc1_lsn"] if area2 else 0,
+                area2["toc2_lsn"] if area2 else 0,
+                area2["toc_sectors"] if area2 else 0,
+                catalog,
+                year,
+                month,
+                day,
+                genre=genre,
+            )
+            mtext = _build_master_text(album_title, album_artist, publisher=publisher, copyright_str=copyright_str)
+            empty_mtext = b"SACDText" + b"\x00" * (SECTOR_SIZE - 8)
+            man_sec = b"SACD_Man" + b"\x00" * (SECTOR_SIZE - 8)
 
-    with open(output_iso_path, "wb") as out:
-        out.write(b"\x00" * (16 * SECTOR_SIZE))
-        out.write(pvd)
-        out.write(term)
-        out.write(b"\x00" * ((510 - 18) * SECTOR_SIZE))
-        for _ in range(3):
-            out.write(mtoc)
-            out.write(mtext)
-            for _ in range(7):
-                out.write(empty_mtext)
-            out.write(man_sec)
-        out.write(b"\x00" * (4 * SECTOR_SIZE))
-
-        for area in (area1, area2):
-            if not area:
-                continue
-            out.write(area["area_toc"])
-            for data in area["packed_tracks"]:
-                out.write(data)
-            out.write(area["area_toc"])
+            out.seek(0)
+            out.write(b"\x00" * (16 * SECTOR_SIZE))
+            out.write(pvd)
+            out.write(term)
+            out.write(b"\x00" * ((510 - 18) * SECTOR_SIZE))
+            for _ in range(3):
+                out.write(mtoc)
+                out.write(mtext)
+                for _ in range(7):
+                    out.write(empty_mtext)
+                out.write(man_sec)
+            out.write(b"\x00" * (4 * SECTOR_SIZE))
+            out.flush()
+        completed_ok = True
+    finally:
+        if not completed_ok and os.path.isfile(output_iso_path):
+            try:
+                os.remove(output_iso_path)
+            except OSError:
+                pass
+        gc.collect()
 
     if progress_cb:
         progress_cb(total_steps, total_steps, "Done.")
+

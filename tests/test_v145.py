@@ -1,0 +1,443 @@
+"""Comprehensive unit & integration tests for SACD Studio v1.50 upgrades."""
+
+import gc
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import tracemalloc
+import wave
+
+import numpy as np
+
+from sacd_studio.core.cd_exporter import export_files_to_redbook_cd, export_sacd_iso_to_redbook_cd
+from sacd_studio.core.cue_utils import parse_cue_sheet
+from sacd_studio.core.dsd_reader import (
+    DsdTrack,
+    StreamingDsdModulator,
+    StreamingDsfWriter,
+    StreamingPolyphaseUpsampler8x,
+    _polyphase_upsample_8x,
+    iter_dsf_planar_chunks,
+    iter_pcm_float32_chunks,
+    probe_dsd_track,
+)
+from sacd_studio.core.sacd_builder import (
+    _pack_and_write_dst_frames_streaming,
+    _pack_dst_frames,
+    build_sacd_iso,
+)
+from sacd_studio.core.sacd_extractor import _format_extension, extract_sacd_tracks, inspect_sacd_iso
+from sacd_studio.dsp.dsd_to_cd import (
+    CD_SECTOR_FRAMES,
+    RedBookDitherer,
+    StreamingDsdToCdDecimator,
+    apply_sacd_cd_gain_and_clip_guard,
+    decimate_dsd_bytes_to_pcm44k,
+    design_kaiser_lowpass_fir,
+    downmix_to_stereo_bs775,
+    measure_true_peak_4x,
+    measure_true_peak_dbfs,
+    pad_to_cd_sector_boundary,
+    resample_pcm_to_44k_float64,
+)
+from sacd_studio.dsp.mastering import (
+    StreamingDeemphasisFilter,
+    StreamingPreSdmLimiter,
+    apply_deemphasis_pcm,
+    apply_gain_db,
+)
+from sacd_studio.services.disc_burner import (
+    DVD_DUAL_LAYER_BYTES,
+    DVD_SINGLE_LAYER_BYTES,
+    OpticalDriveInfo,
+    build_linux_cd_burn_cmd,
+    build_linux_dvd_burn_cmd,
+    build_macos_dvd_burn_cmd,
+    build_windows_imapi2_cd_script,
+    build_windows_imapi2_iso_script,
+    check_burn_tools,
+    check_media_capacity,
+    list_optical_drives,
+)
+from sacd_studio.ui.dialogs import AuthoringDspDialog, AuthoringSettingsDialog, BurnDiscDialog
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _make_wav(path: str, sr: int, channels: int, duration_sec: float, freq_hz: float = 1000.0, amp: float = 0.25) -> str:
+    n = int(round(sr * duration_sec))
+    t = np.arange(n, dtype=np.float64) / sr
+    sig = amp * np.sin(2.0 * np.pi * freq_hz * t)
+    arr = np.column_stack([sig * (1.0 - 0.05 * c) for c in range(channels)])
+    pcm = np.clip(np.rint(arr * 32767.0), -32768, 32767).astype("<i2")
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    return path
+
+
+def _make_dsd_track(title: str, channels: int, frames: int = 12, seed: int = 7, isrc: str = "USRC12345678") -> DsdTrack:
+    n_bytes = frames * 4704
+    rng = np.random.default_rng(seed)
+    t = np.arange(n_bytes * 8, dtype=np.float64) / 2822400.0
+    sig = 0.22 * np.sin(2.0 * np.pi * 1000.0 * t)
+    # 1st-order sigma-delta modulation for clean synthetic DSD64 sine
+    ch_data = []
+    for c in range(channels):
+        acc = 0.0
+        s = sig + (rng.random(len(sig)) - rng.random(len(sig))) * 0.002
+        # Vectorized cumulative-sum 1st-order PDM for speed
+        cs = np.cumsum(s * 0.5 + 0.5)
+        fl = np.floor(cs)
+        prev = np.empty_like(fl)
+        prev[0] = 0.0
+        prev[1:] = fl[:-1]
+        bits = (fl > prev).astype(np.uint8)
+        ch_data.append(np.packbits(bits, bitorder="big").tobytes())
+        _ = acc
+    return DsdTrack(
+        title=title,
+        channels=channels,
+        sample_rate=2822400,
+        sample_count=n_bytes * 8,
+        channel_data=ch_data,
+        artist="Test Artist",
+        album="Test SACD",
+        isrc=isrc,
+    )
+
+
+def test_1_authoring_settings_dialog_and_create_tab_declutter():
+    assert AuthoringSettingsDialog is not None
+    assert AuthoringDspDialog is not None
+    assert BurnDiscDialog is not None
+
+    create_tab_src = open(os.path.join(REPO_ROOT, "sacd_studio", "ui", "tabs", "create_tab.py"), encoding="utf-8").read()
+    main_win_src = open(os.path.join(REPO_ROOT, "sacd_studio", "ui", "main_window.py"), encoding="utf-8").read()
+    dlg_src = open(os.path.join(REPO_ROOT, "sacd_studio", "ui", "dialogs", "authoring_settings.py"), encoding="utf-8").read()
+
+    # Decluttered create_tab invariants
+    assert "self.btn_authoring_dsp" in create_tab_src
+    assert "self.lbl_dsp_pill" in create_tab_src
+    assert "self.btn_build_burn" in create_tab_src
+    assert "AuthoringSettingsDialog" in create_tab_src
+    assert "self.sw_gapless" not in create_tab_src
+    assert "self.xfade_wrap" not in create_tab_src
+    assert "self.sw_gapless" not in main_win_src
+    assert "self.xfade_wrap" not in main_win_src
+
+    # AuthoringSettingsDialog 3-tab structure & Cancel/Apply/Reset buttons
+    for label in ("Sigma-Delta & Resampling", "Loudness & Multichannel", "Disc & Authoring", "Reset to Defaults", "Cancel", "Apply"):
+        assert label in dlg_src, f"Missing '{label}' in AuthoringSettingsDialog"
+
+    # Burn Disc sidebar button & opener
+    assert "self.nav_burn" in main_win_src
+    assert "def _open_burn_dialog" in main_win_src
+
+
+def test_2_streaming_memory_optimization_and_chunk_parity():
+    # 1. Exact parity of StreamingPolyphaseUpsampler8x vs _polyphase_upsample_8x
+    rng = np.random.default_rng(123)
+    sig = rng.uniform(-0.5, 0.5, size=500).astype(np.float64)
+    ref = _polyphase_upsample_8x(sig, half_taps=16, window="kaiser", beta=9.0)
+    for splits in ([1, 7, 15, 16, 33, 100], [17, 17, 17, 17, 17]):
+        up = StreamingPolyphaseUpsampler8x(half_taps=16, window="kaiser", beta=9.0)
+        parts = []
+        pos = 0
+        for sz in splits:
+            if pos >= len(sig):
+                break
+            nxt = min(len(sig), pos + sz)
+            parts.append(up.process_chunk(sig[pos:nxt], is_last=(nxt == len(sig))))
+            pos = nxt
+        if pos < len(sig):
+            parts.append(up.process_chunk(sig[pos:], is_last=True))
+        got = np.concatenate(parts)
+        assert len(got) == len(ref)
+        assert np.max(np.abs(got - ref)) < 1e-12
+
+    # 2. StreamingDeemphasisFilter parity
+    pcm = rng.uniform(-0.4, 0.4, size=(4096, 2)).astype(np.float32)
+    de_ref = apply_deemphasis_pcm(pcm, sample_rate=352800.0)
+    de_s = StreamingDeemphasisFilter(sample_rate=352800.0, channels=2)
+    de_got = np.concatenate([de_s.process_chunk(pcm[i : i + 777]) for i in range(0, len(pcm), 777)], axis=0)
+    assert np.max(np.abs(de_got - de_ref)) < 1e-5
+
+    # 3. StreamingPreSdmLimiter ceiling enforcement across chunks
+    hot = (np.sin(2.0 * np.pi * 1000.0 * np.arange(8000) / 352800.0) * 1.5).astype(np.float32)
+    hot = np.column_stack([hot, -hot])
+    lim = StreamingPreSdmLimiter(mode="limiter", sample_rate=352800)
+    parts = [lim.process_chunk(hot[:3000], is_last=False), lim.process_chunk(hot[3000:6000], is_last=False), lim.process_chunk(hot[6000:], is_last=True)]
+    lim_out = np.concatenate(parts, axis=0)
+    assert lim_out.shape == hot.shape
+    assert float(np.max(np.abs(lim_out))) <= 10.0 ** (-1.0 / 20.0) + 1e-5
+
+    # 4. Bounded apply_gain_db check
+    gained = apply_gain_db(pcm, -6.0)
+    assert np.allclose(gained, pcm * np.float32(10.0 ** (-6.0 / 20.0)), atol=1e-6)
+
+    # 5. Streaming DST packetizer parity with _pack_dst_frames
+    fake_dst_frames = [bytes([i % 256]) * (400 + (i * 197) % 3500) for i in range(25)]
+    dst_ref, fcnt_ref = _pack_dst_frames(fake_dst_frames, channels=2, start_frame_idx=10)
+    bio = io.BytesIO()
+    slen_got, fcnt_got = _pack_and_write_dst_frames_streaming(bio, iter(fake_dst_frames), channels=2, start_frame_idx=10)
+    assert fcnt_got == fcnt_ref
+    assert slen_got * 2048 == len(dst_ref)
+    assert bio.getvalue() == dst_ref
+
+    with tempfile.TemporaryDirectory(prefix="sacd_v145_mem_") as tmp:
+        # 6. StreamingDsfWriter + iter_dsf_planar_chunks exact round-trip
+        dsf_p = os.path.join(tmp, "roundtrip.dsf")
+        orig_ch = [bytes(range(256)) * 50, bytes(range(255, -1, -1)) * 50]
+        with StreamingDsfWriter(dsf_p, channels=2, sample_rate=2822400) as dw:
+            dw.write_planar([orig_ch[0][:5000], orig_ch[1][:5000]])
+            dw.write_planar([orig_ch[0][5000:], orig_ch[1][5000:]])
+        rt = [bytearray(), bytearray()]
+        for chunk in iter_dsf_planar_chunks(dsf_p, chunk_blocks=2):
+            rt[0].extend(chunk[0])
+            rt[1].extend(chunk[1])
+        assert bytes(rt[0]) == orig_ch[0]
+        assert bytes(rt[1]) == orig_ch[1]
+
+        # 7. iter_pcm_float32_chunks emits is_last only on final chunk
+        wav_51 = _make_wav(os.path.join(tmp, "mch51.wav"), 48000, 6, 0.35, 440.0, 0.3)
+        chunks_meta = [(c.shape, last) for c, last in iter_pcm_float32_chunks(wav_51, 6, chunk_sec=0.1, dsd_preset="fast")]
+        assert len(chunks_meta) >= 2
+        assert all(not last for _, last in chunks_meta[:-1])
+        assert chunks_meta[-1][1] is True
+
+        # 8. StreamingDsdModulator produces exact expected byte count
+        mod = StreamingDsdModulator(channels=2, dsd_preset="fast")
+        pcm_tiny = np.zeros((1000, 2), dtype=np.float32)
+        b1 = mod.process_chunk(pcm_tiny[:400], is_last=False)
+        b2 = mod.process_chunk(pcm_tiny[400:], is_last=True)
+        assert len(b1[0]) + len(b2[0]) == 1000
+
+        # 9. Multi-track 5.1 -> Dual-Area ISO streaming build + memory baseline check
+        t1 = probe_dsd_track(wav_51)
+        t2 = probe_dsd_track(wav_51)
+        t1.title = "Track One"
+        t2.title = "Track Two"
+        iso_out = os.path.join(tmp, "dual_stream.iso")
+        gc.collect()
+        tracemalloc.start()
+        base_cur, _ = tracemalloc.get_traced_memory()
+        build_sacd_iso(
+            mch_tracks=[t1, t2],
+            output_iso_path=iso_out,
+            album_title="Stream Test",
+            album_artist="Tester",
+            auto_stereo_downmix=True,
+            dsd_preset="fast",
+            gain_db=-6.0,
+        )
+        gc.collect()
+        end_cur, peak_mem = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        assert os.path.isfile(iso_out)
+        disc = inspect_sacd_iso(iso_out)
+        assert len(disc.areas) == 2
+        assert disc.areas[0].channels == 2 and len(disc.areas[0].tracks) == 2
+        assert disc.areas[1].channels == 6 and len(disc.areas[1].tracks) == 2
+        # Residual Python RAM should drop right back near baseline (< 20 MB delta)
+        assert (end_cur - base_cur) < 20 * 1024 * 1024, f"RAM leak: {(end_cur - base_cur) / 1e6:.2f} MB"
+        assert peak_mem < 200 * 1024 * 1024
+
+
+def test_3_disc_burner_drive_detection_capacity_and_commands():
+    tools = check_burn_tools()
+    assert "os" in tools and "summary" in tools
+
+    drives = list_optical_drives()
+    assert isinstance(drives, list)
+
+    with tempfile.TemporaryDirectory(prefix="sacd_v145_burn_") as tmp:
+        # Simulate capacities using sparse files (zero disk usage on Linux)
+        iso_sl = os.path.join(tmp, "sl.iso")
+        with open(iso_sl, "wb") as f:
+            f.truncate(1024 * 1024 * 100)  # 100 MB
+        ok, msg = check_media_capacity(iso_sl, "sacd_iso")
+        assert ok and "single-layer DVD" in msg
+
+        iso_dl = os.path.join(tmp, "dl.iso")
+        with open(iso_dl, "wb") as f:
+            f.truncate(DVD_SINGLE_LAYER_BYTES + 10_000_000)
+        ok, msg = check_media_capacity(iso_dl, "sacd_iso")
+        assert ok and "DVD+R DL" in msg
+
+        iso_too_big = os.path.join(tmp, "big.iso")
+        with open(iso_too_big, "wb") as f:
+            f.truncate(DVD_DUAL_LAYER_BYTES + 10_000_000)
+        ok, msg = check_media_capacity(iso_too_big, "sacd_iso")
+        assert not ok and "exceeds" in msg
+
+        # Drive free-space override
+        tiny_drive = OpticalDriveInfo(id="/dev/sr0", name="Test", device_path="/dev/sr0", free_bytes=50 * 1024 * 1024)
+        ok, _ = check_media_capacity(iso_sl, "sacd_iso", drive=tiny_drive)
+        assert not ok
+
+        # Linux / macOS / Windows command builders
+        dvd_cmd = build_linux_dvd_burn_cmd(iso_sl, "/dev/sr0", speed="4x", finalize=True, verify=True, eject=True)
+        assert dvd_cmd[0] == "growisofs"
+        assert "-dvd-compat" in dvd_cmd
+        assert "-speed=4" in dvd_cmd
+        assert f"/dev/sr0={iso_sl}" in dvd_cmd
+
+        cdrdao_cmd = build_linux_cd_burn_cmd("/tmp/a.cue", "/dev/sr0", speed="2x", finalize=True, eject=True, tool="cdrdao")
+        assert cdrdao_cmd[0] == "cdrdao" and "--speed" in cdrdao_cmd and "--eject" in cdrdao_cmd
+
+        wodim_cmd = build_linux_cd_burn_cmd("/tmp/a.cue", "/dev/sr0", speed="Auto", finalize=True, eject=False, tool="wodim")
+        assert wodim_cmd[0] == "wodim" and "-dao" in wodim_cmd and "cuefile=/tmp/a.cue" in wodim_cmd
+
+        mac_cmd = build_macos_dvd_burn_cmd(iso_sl, speed="4x", verify=True, eject=False)
+        assert mac_cmd[:2] == ["hdiutil", "burn"] and "-verifyburn" in mac_cmd and "-noeject" in mac_cmd
+
+        ps_iso = build_windows_imapi2_iso_script(r"C:\test\album.iso", "drive-id", speed="4x", finalize=True, eject=True)
+        assert "IMAPI2.MsftDiscFormat2Data" in ps_iso and "$fmt.ForceMediaToBeClosed = $true" in ps_iso
+
+        ps_cd = build_windows_imapi2_cd_script([r"C:\t1.wav", r"C:\t2.wav"], "drive-id", speed="2x", finalize=True)
+        assert "IMAPI2.MsftDiscFormat2TrackAtOnce" in ps_cd and "$tao.AddAudioTrack" in ps_cd
+
+        # Audio CD capacity check on WAV folder
+        cd_dir = os.path.join(tmp, "cd_wavs")
+        os.makedirs(cd_dir)
+        _make_wav(os.path.join(cd_dir, "01.wav"), 44100, 2, 1.0)
+        ok, msg = check_media_capacity(cd_dir, "audio_cd")
+        assert ok and "CD-R" in msg
+
+    # CLI burn-drives smoke check
+    cli_burn = subprocess.run(
+        [sys.executable, os.path.join(REPO_ROOT, "main.py"), "burn-drives"],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_burn.returncode == 0, f"CLI burn-drives failed: {cli_burn.stderr}"
+    assert "Optical Burning Backend" in cli_burn.stdout
+
+
+def test_4_dsd_to_cd_anti_aliasing_dither_and_redbook_export():
+    # 1. Stopband attenuation of Stage 3 Kaiser FIR (513 taps, fc=21kHz @ 88.2kHz) > 100 dB for >=22.05 kHz
+    h3 = design_kaiser_lowpass_fir(513, 21000.0, 88200.0, beta=12.0)
+    nfft = 16384
+    H = np.abs(np.fft.rfft(h3, n=nfft))
+    freqs = np.fft.rfftfreq(nfft, d=1.0 / 88200.0)
+    pb_db = 20.0 * np.log10(np.maximum(H[freqs <= 19900.0], 1e-12))
+    sb_db = 20.0 * np.log10(np.maximum(H[freqs >= 22050.0], 1e-12))
+    assert float(np.max(np.abs(pb_db))) < 0.05
+    assert float(np.max(sb_db)) < -100.0, f"Expected < -100 dB stopband, got {np.max(sb_db):.1f} dB"
+
+    # 2. Ultrasonic alias rejection on 88.2 kHz -> 44.1 kHz decimation
+    n88 = 17640
+    t88 = np.arange(n88, dtype=np.float64) / 88200.0
+    sig_in = np.sin(2.0 * np.pi * 1000.0 * t88) + np.sin(2.0 * np.pi * 30000.0 * t88)
+    dec44 = resample_pcm_to_44k_float64(np.column_stack([sig_in, sig_in]), 88200)
+    # 30 kHz aliases to 14.1 kHz if unfiltered; verify strong suppression
+    win = np.hanning(len(dec44) - 1024)
+    spec = np.abs(np.fft.rfft(dec44[512:-512, 0] * win))
+    f44 = np.fft.rfftfreq(len(win), d=1.0 / 44100.0)
+    p_1k = float(np.max(spec[(f44 >= 900) & (f44 <= 1100)]))
+    p_alias = float(np.max(spec[(f44 >= 13900) & (f44 <= 14300)]))
+    assert 20.0 * np.log10(max(p_alias, 1e-12) / max(p_1k, 1e-12)) < -95.0
+
+    # 3. 4x True Peak catches inter-sample peak above sample peak + auto_safe guards ceiling
+    n_isp = 4000
+    t_isp = np.arange(n_isp, dtype=np.float64)
+    # 11.025 kHz sine shifted by 45 degrees hits sample peak 0.707 but true peak 1.0!
+    isp_sig = np.sin(2.0 * np.pi * t_isp / 4.0 + np.pi / 4.0) * 0.99
+    assert float(np.max(np.abs(isp_sig))) < 0.75
+    assert measure_true_peak_4x(isp_sig) > 0.96
+    guarded = apply_sacd_cd_gain_and_clip_guard(np.column_stack([isp_sig, isp_sig]), gain_db=6.0, clip_guard="auto_safe", ceiling_dbfs=-0.1)
+    assert measure_true_peak_dbfs(guarded) <= -0.05
+
+    # 4. BS.775 downmix sanity
+    mch = np.zeros((10, 6), dtype=np.float64)
+    mch[:, 2] = 1.0  # Center only
+    dm = downmix_to_stereo_bs775(mch)
+    assert dm.shape == (10, 2) and np.allclose(dm[:, 0], dm[:, 1]) and np.allclose(dm[:, 0], 0.35355339, atol=1e-5)
+
+    # 5. Noise-shaped TPDF has lower 1-5 kHz noise and higher >16 kHz noise than flat TPDF
+    zero_in = np.zeros((65536, 1), dtype=np.float64)
+    q_flat = RedBookDitherer("tpdf", channels=1, seed=42).process(zero_in)[:, 0].astype(np.float64)
+    q_shp = RedBookDitherer("tpdf_shaped", channels=1, seed=42).process(zero_in)[:, 0].astype(np.float64)
+    q_none = RedBookDitherer("none", channels=1, seed=42).process(zero_in)[:, 0].astype(np.float64)
+    assert np.all(q_none == 0.0)
+    f_d = np.fft.rfftfreq(len(zero_in), d=1.0 / 44100.0)
+    s_flat = np.abs(np.fft.rfft(q_flat)) ** 2
+    s_shp = np.abs(np.fft.rfft(q_shp)) ** 2
+    mid_mask = (f_d >= 1000.0) & (f_d <= 5000.0)
+    hi_mask = (f_d >= 16000.0) & (f_d <= 21500.0)
+    assert float(np.mean(s_shp[mid_mask])) < float(np.mean(s_flat[mid_mask])) * 0.5
+    assert float(np.mean(s_shp[hi_mask])) > float(np.mean(s_flat[hi_mask])) * 2.0
+
+    # 6. Exact 588-sample CD-DA sector boundary alignment
+    unaligned = np.zeros((1000, 2), dtype="<i2")
+    padded = pad_to_cd_sector_boundary(unaligned)
+    assert padded.shape == (1176, 2) and padded.shape[0] % CD_SECTOR_FRAMES == 0
+
+    # 7. _format_extension mapping
+    assert _format_extension("cd_redbook") == "wav"
+
+    # 8. End-to-end Stereo ISO & Multichannel-only ISO -> Red Book CD WAV + CUE
+    with tempfile.TemporaryDirectory(prefix="sacd_v145_cd_") as tmp:
+        # Stereo ISO
+        st_iso = os.path.join(tmp, "stereo.iso")
+        st_trks = [_make_dsd_track("Alpha", 2, frames=12, seed=1, isrc="ITAB12600001"), _make_dsd_track("Beta", 2, frames=15, seed=2, isrc="ITAB12600002")]
+        build_sacd_iso(tracks=st_trks, output_iso_path=st_iso, album_title="RedBook Test", album_artist="Synth")
+
+        cd_out = os.path.join(tmp, "cd_out")
+        res = export_sacd_iso_to_redbook_cd(st_iso, cd_out, gain_db=6.0, dither_mode="tpdf_shaped", clip_guard="auto_safe")
+        assert not res["downmixed"]
+        assert len(res["wav_files"]) == 2
+        assert os.path.isfile(res["cue_path"])
+        for wp in res["wav_files"]:
+            with wave.open(wp, "rb") as wf:
+                assert wf.getnchannels() == 2
+                assert wf.getsampwidth() == 2
+                assert wf.getframerate() == 44100
+                assert wf.getnframes() % CD_SECTOR_FRAMES == 0
+        cue_specs = parse_cue_sheet(res["cue_path"])
+        assert len(cue_specs) == 2
+        assert cue_specs[0].title == "Alpha"
+        assert cue_specs[0].isrc == "ITAB12600001"
+
+        # extract_sacd_tracks delegation
+        disc = inspect_sacd_iso(st_iso)
+        ext_cd_out = os.path.join(tmp, "ext_cd")
+        wavs = extract_sacd_tracks(disc, disc.areas[0], disc.areas[0].tracks, ext_cd_out, fmt="cd_redbook", pcm_gain_db=3.0, cd_dither="tpdf", generate_cue=True)
+        assert len(wavs) == 2 and all(w.endswith(".wav") for w in wavs)
+
+        # CLI cd-export smoke check
+        cli_cd_dir = os.path.join(tmp, "cli_cd_out")
+        cli_cd = subprocess.run(
+            [sys.executable, os.path.join(REPO_ROOT, "main.py"), "cd-export", st_iso, "-o", cli_cd_dir],
+            capture_output=True,
+            text=True,
+        )
+        assert cli_cd.returncode == 0, f"CLI cd-export failed: {cli_cd.stderr}"
+        assert any(fn.endswith(".wav") for fn in os.listdir(cli_cd_dir))
+        assert any(fn.endswith(".cue") for fn in os.listdir(cli_cd_dir))
+
+        # Multichannel-only ISO -> automatic BS.775 2.0 downmix
+        mch_iso = os.path.join(tmp, "mch_only.iso")
+        build_sacd_iso(mch_tracks=[_make_dsd_track("Surround", 6, frames=12, seed=5)], output_iso_path=mch_iso, album_title="MCH CD")
+        mch_cd_out = os.path.join(tmp, "mch_cd_out")
+        res_mch = export_sacd_iso_to_redbook_cd(mch_iso, mch_cd_out, gain_db=0.0, dither_mode="tpdf")
+        assert res_mch["downmixed"] is True
+        assert len(res_mch["wav_files"]) == 1
+        with wave.open(res_mch["wav_files"][0], "rb") as wf:
+            assert wf.getnchannels() == 2 and wf.getframerate() == 44100 and wf.getnframes() % CD_SECTOR_FRAMES == 0
+
+        # export_files_to_redbook_cd from direct DSD bytes -> DSF -> WAV+CUE
+        dsf_p = os.path.join(tmp, "single.dsf")
+        with StreamingDsfWriter(dsf_p, 2, 2822400) as dw:
+            dw.write_planar(st_trks[0].channel_data)
+        res_files = export_files_to_redbook_cd([dsf_p], os.path.join(tmp, "files_cd"), album_title="DSF CD")
+        assert len(res_files["wav_files"]) == 1 and os.path.isfile(res_files["cue_path"])
+
+        # Sanity check direct helper decimate_dsd_bytes_to_pcm44k
+        pcm44 = decimate_dsd_bytes_to_pcm44k(st_trks[0].channel_data, sample_rate=2822400)
+        assert pcm44.ndim == 2 and pcm44.shape[1] == 2 and pcm44.shape[0] > 5000

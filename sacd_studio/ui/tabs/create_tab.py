@@ -28,7 +28,7 @@ from sacd_studio.core.sacd_extractor import (
 from sacd_studio.dsp.analyzer import compute_dsd_spectrum_and_waveform, compute_file_analysis
 from sacd_studio.services.tools_manager import save_settings
 from sacd_studio.ui.dialogs import (
-    AuthoringDspDialog,
+    AuthoringSettingsDialog,
     EditTrackDialog,
     OnlineLookupDialog,
     PickIsoTracksDialog,
@@ -295,35 +295,14 @@ class CreateTabMixin:
             height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
         ).grid(row=0, column=1, sticky="ew")
 
-        opts_top = ctk.CTkFrame(out_card, fg_color="transparent")
-        opts_top.grid(row=3, column=0, sticky="ew", padx=16, pady=(5, 3))
-        ctk.CTkSwitch(
-            opts_top, text="DST Lossless", variable=self.var_use_dst,
-            progress_color=ACCENT, button_color=TEXT_MAIN,
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 14))
-        self.sw_gapless = ctk.CTkSwitch(
-            opts_top, text="Gapless", variable=self.var_gapless,
-            progress_color=ACCENT, button_color=TEXT_MAIN,
-            font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
-        )
-        self.xfade_wrap = ctk.CTkFrame(opts_top, fg_color="transparent")
-        ctk.CTkLabel(
-            self.xfade_wrap, text="Xfade(s):", font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
-        ).pack(side="left", padx=(0, 4))
-        ctk.CTkEntry(
-            self.xfade_wrap, textvariable=self.var_crossfade, width=48, height=26, corner_radius=6,
-            fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN,
-        ).pack(side="left")
-
         self.create_dsp_summary_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        self.create_dsp_summary_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(4, 6))
+        self.create_dsp_summary_row.grid(row=3, column=0, sticky="ew", padx=16, pady=(6, 6))
         self.create_dsp_summary_row.columnconfigure(1, weight=1)
 
         self.btn_authoring_dsp = ctk.CTkButton(
             self.create_dsp_summary_row,
-            text="⚙  Mastering & DSP...",
-            width=154,
+            text="⚙  Authoring & DSP Settings...",
+            width=198,
             height=28,
             corner_radius=8,
             fg_color=BTN_SEC,
@@ -334,7 +313,7 @@ class CreateTabMixin:
         self.btn_authoring_dsp.grid(row=0, column=0, sticky="w", padx=(0, 10))
         attach_tooltip(
             self.btn_authoring_dsp,
-            "Open categorized Mastering & DSP settings (Album Gain, Target LUFS, Pre-SDM Limiter, SDM Order/Dither, Channel Conditioning, HDCD, and De-Emphasis).",
+            "Open tabbed Authoring & DSP Settings (Sigma-Delta & Resampling, Loudness & Multichannel, DST Lossless, Gapless, and Crossfade).",
         )
 
         pill_frame = ctk.CTkFrame(
@@ -343,6 +322,7 @@ class CreateTabMixin:
             border_color=BORDER,
             border_width=1,
             corner_radius=12,
+            cursor="hand2",
         )
         pill_frame.grid(row=0, column=1, sticky="ew")
         self.lbl_dsp_pill = ctk.CTkLabel(
@@ -351,15 +331,18 @@ class CreateTabMixin:
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             text_color=BADGE_FG,
             anchor="w",
+            cursor="hand2",
         )
         self.lbl_dsp_pill.pack(fill="x", padx=10, pady=4)
+        pill_frame.bind("<Button-1>", lambda _e: self._open_authoring_dsp())
+        self.lbl_dsp_pill.bind("<Button-1>", lambda _e: self._open_authoring_dsp())
         self._dsp_pill_tip_objs = attach_tooltip(
             [pill_frame, self.lbl_dsp_pill],
-            "Active Mastering & DSP settings. Click 'Mastering & DSP...' to configure.",
+            "Active Authoring & DSP chain. Click to open Authoring & DSP Settings.",
         )
 
         build_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        build_row.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 4))
+        build_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
         build_row.columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(build_row, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -367,36 +350,52 @@ class CreateTabMixin:
         self.progress.grid(row=0, column=0, sticky="ew", padx=(0, 10))
 
         self.btn_build_open = ctk.CTkButton(
-            build_row, text="Open Folder", width=92, height=34, corner_radius=8,
+            build_row, text="Open Folder", width=88, height=34, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=11),
             command=lambda: _open_folder_in_explorer(self.last_built_iso or self.var_output.get()),
         )
         self.btn_build_open.grid(row=0, column=1, padx=(0, 6))
 
+        self.btn_build_burn = ctk.CTkButton(
+            build_row, text="Burn ISO...", width=86, height=34, corner_radius=8, state="disabled",
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=BADGE_FG,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self._burn_last_built_iso,
+        )
+        self.btn_build_burn.grid(row=0, column=2, padx=(0, 6))
+        attach_tooltip(self.btn_build_burn, "Burn the built SACD-R ISO image directly to a blank DVD-R / DVD+R disc.")
+
         self.btn_build_cancel = ctk.CTkButton(
-            build_row, text="Cancel", width=70, height=34, corner_radius=8, state="disabled",
+            build_row, text="Cancel", width=66, height=34, corner_radius=8, state="disabled",
             fg_color=BTN_DANGER, hover_color=BTN_DANGER_HOVER, text_color=TEXT_DANGER,
             font=ctk.CTkFont(family="Segoe UI", size=12), command=self._cancel_build,
         )
-        self.btn_build_cancel.grid(row=0, column=2, padx=(0, 6))
+        self.btn_build_cancel.grid(row=0, column=3, padx=(0, 6))
 
         self.btn_build = ctk.CTkButton(
-            build_row, text="Build SACD ISO", width=136, height=34, corner_radius=8,
+            build_row, text="Build SACD ISO", width=132, height=34, corner_radius=8,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
             command=self._start_build,
         )
-        self.btn_build.grid(row=0, column=3)
+        self.btn_build.grid(row=0, column=4)
 
         ctk.CTkLabel(
             out_card, textvariable=self.var_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ).grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 10))
 
         self._update_dsp_pill()
         return page
 
     def _open_authoring_dsp(self):
-        AuthoringDspDialog(self, self)
+        AuthoringSettingsDialog(self, self)
+
+    def _burn_last_built_iso(self):
+        iso_path = self.last_built_iso or self.var_output.get().strip()
+        if iso_path and os.path.isfile(iso_path):
+            self._open_burn_dialog(mode="sacd_iso", source_path=iso_path)
+        else:
+            self._open_burn_dialog(mode="sacd_iso", source_path="")
 
     def _update_dsp_pill(self):
         gain_lbl = self.var_album_gain.get()
@@ -415,13 +414,26 @@ class CreateTabMixin:
             "Custom JSON...": "Custom SDM",
         }.get(self.var_sdm_order.get(), self.var_sdm_order.get())
 
-        parts = [gain_short, sdm_short]
         dither = self.var_sdm_dither.get()
-        if dither != "TPDF":
-            parts.append(dither)
         preset = self.var_dsd_preset.get()
-        if preset != "Balanced (SoXR)":
-            parts.append(preset.split(" ")[0])
+        preset_short = {
+            "Balanced (SoXR)": "SoXR Balanced",
+            "Archival (Max)": "SoXR Archival",
+            "Fast": "Fast",
+        }.get(preset, preset)
+
+        parts = [sdm_short, dither, preset_short, gain_short]
+        if self.var_use_dst.get():
+            parts.append("DST On")
+        if not self.var_gapless.get():
+            parts.append("Non-Gapless")
+        xf_raw = (self.var_crossfade.get() or "0").strip()
+        try:
+            xf_val = float(xf_raw)
+        except ValueError:
+            xf_val = 0.0
+        if xf_val > 0.0:
+            parts.append(f"Xfade {xf_val:g}s")
         lim = self.var_pre_sdm_limiter.get()
         if lim != "Off":
             parts.append(lim.split(" (")[0])
@@ -445,21 +457,24 @@ class CreateTabMixin:
             parts.append(f"DeEmph:{de.split(' ')[0]}")
 
         summary = " • ".join(parts)
-        if len(summary) > 56:
-            summary = summary[:53].rstrip() + "…"
+        if len(summary) > 78:
+            summary = summary[:75].rstrip() + "…"
         self.var_dsp_pill.set(summary)
         if getattr(self, "_dsp_pill_tip_objs", None):
             full_tip = (
-                f"Album Gain: {gain_lbl}\n"
-                f"SDM: {self.var_sdm_order.get()} / {dither} / {preset}\n"
-                f"Pre-SDM Limiter: {lim} | LUFS: {lufs} ({self.var_lufs_mode.get()})\n"
-                f"Conditioning: BS.775={'On' if self.var_auto_downmix.get() else 'Off'}, "
+                f"Active Authoring & DSP Chain (click to edit):\n"
+                f"• SDM: {self.var_sdm_order.get()}  |  Dither: {dither}  |  Resampler: {preset}\n"
+                f"• Album Gain: {gain_lbl}  |  Pre-SDM Limiter: {lim}\n"
+                f"• Target LUFS: {lufs} ({self.var_lufs_mode.get()})\n"
+                f"• Disc: DST={'On' if self.var_use_dst.get() else 'Off'}, "
+                f"Gapless={'On' if self.var_gapless.get() else 'Off'}, Crossfade={xf_val:g}s\n"
+                f"• Conditioning: BS.775={'On' if self.var_auto_downmix.get() else 'Off'}, "
                 f"DC Block={'On' if self.var_dc_block.get() else 'Off'}, "
                 f"Invert Ø={'On' if self.var_phase_invert.get() else 'Off'}, Map={cmap}\n"
-                f"Decoders: HDCD={hdcd}, De-Emph={de}"
+                f"• Decoders: HDCD={hdcd}, De-Emph={de}"
             )
             for tip_obj in getattr(self, "_dsp_pill_tip_objs", []):
-                tip_obj.text = full_tip
+                tip_obj.set_text(full_tip)
 
     def _add_meta_row(self, parent, row: int, label: str, var: tk.StringVar, placeholder: str):
         f = ctk.CTkFrame(parent, fg_color="transparent")
@@ -1161,6 +1176,8 @@ class CreateTabMixin:
             messagebox.showerror("Build Failed", str(error))
         else:
             self.last_built_iso = out_path
+            if hasattr(self, "btn_build_burn"):
+                self.btn_build_burn.configure(state="normal")
             # Also copy Cover.jpg alongside the authored ISO if a cover image is selected
             cov = self.var_cover.get().strip()
             if cov and os.path.isfile(cov):

@@ -39,6 +39,7 @@ from sacd_studio.ui.theme import (
     BTN_DANGER_HOVER,
     BTN_SEC,
     BTN_SEC_HOVER,
+    CD_DITHER_GUI_MAP,
     CH_MAP_GUI_MAP,
     DOWNMIX_GUI_MAP,
     EXPERT_EXT_FMTS,
@@ -302,33 +303,40 @@ class ExtractTabMixin:
         self.ext_progress.set(0)
         self.ext_progress.grid(row=0, column=0, sticky="ew", padx=(0, 10))
 
+        self.btn_ext_burn_cd = ctk.CTkButton(
+            row3, text="Send to Burn Disc", width=120, height=34, corner_radius=8, state="disabled",
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self._ext_send_to_burn_disc,
+        )
+        self.btn_ext_burn_cd.grid(row=0, column=1, padx=(0, 6))
+
         self.btn_ext_open = ctk.CTkButton(
-            row3, text="Open Folder", width=92, height=34, corner_radius=8,
+            row3, text="Open Folder", width=88, height=34, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=11),
             command=lambda: _open_folder_in_explorer(self.last_ext_dir or self.var_ext_outdir.get()),
         )
-        self.btn_ext_open.grid(row=0, column=1, padx=(0, 6))
+        self.btn_ext_open.grid(row=0, column=2, padx=(0, 6))
 
         self.btn_ext_cancel = ctk.CTkButton(
-            row3, text="Cancel", width=70, height=34, corner_radius=8, state="disabled",
+            row3, text="Cancel", width=68, height=34, corner_radius=8, state="disabled",
             fg_color=BTN_DANGER, hover_color=BTN_DANGER_HOVER, text_color=TEXT_DANGER,
             font=ctk.CTkFont(family="Segoe UI", size=12), command=self._cancel_extract,
         )
-        self.btn_ext_cancel.grid(row=0, column=2, padx=(0, 6))
+        self.btn_ext_cancel.grid(row=0, column=3, padx=(0, 6))
 
         self.btn_ext_sel = ctk.CTkButton(
-            row3, text="Extract Selected", width=124, height=34, corner_radius=8,
+            row3, text="Extract Selected", width=120, height=34, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             command=lambda: self._start_extract(selected_only=True),
         )
-        self.btn_ext_sel.grid(row=0, column=3, padx=(0, 6))
+        self.btn_ext_sel.grid(row=0, column=4, padx=(0, 6))
 
         self.btn_ext_all = ctk.CTkButton(
-            row3, text="Extract All Tracks", width=142, height=34, corner_radius=8,
+            row3, text="Extract All Tracks", width=136, height=34, corner_radius=8,
             fg_color=ACCENT, hover_color=ACCENT_HOVER, font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
             command=lambda: self._start_extract(selected_only=False),
         )
-        self.btn_ext_all.grid(row=0, column=4)
+        self.btn_ext_all.grid(row=0, column=5)
 
         ctk.CTkLabel(
             out_card, textvariable=self.var_ext_status, font=ctk.CTkFont(family="Segoe UI", size=11),
@@ -441,13 +449,27 @@ class ExtractTabMixin:
         ExtractDspDialog(self, self)
         self._update_ext_dsp_pill()
 
+    def _ext_send_to_burn_disc(self):
+        target = getattr(self, "last_ext_cd_cue", "") or self.last_ext_dir or self.var_ext_outdir.get().strip()
+        if target and os.path.exists(target):
+            self._open_burn_dialog(mode="audio_cd", source_path=target)
+        else:
+            self._open_burn_dialog(mode="audio_cd")
+
     def _update_ext_dsp_pill(self):
         if not hasattr(self, "var_ext_dsp_pill"):
             return
         fmt = self.var_ext_fmt.get()
         if fmt not in PCM_EXT_LABELS:
             summary = "DSD Direct (No PCM DSP)"
-            tip = "DSD direct extraction selected. Switch format to FLAC, WAV, DXD, or WV to configure PCM & Mastering DSP."
+            tip = "DSD direct extraction selected. Switch format to FLAC, WAV, DXD, Audio CD, or WV to configure PCM & Mastering DSP."
+        elif fmt in ("Audio CD", "Red Book Audio CD (16b/44.1k + CUE)"):
+            cdd = self.var_ext_cd_dither.get() if hasattr(self, "var_ext_cd_dither") else "TPDF"
+            parts = ["16b/44.1k + CUE", f"Gain {self.var_ext_gain.get()}", f"Dither {cdd}"]
+            if self.var_ext_limiter.get() != "Off":
+                parts.append(self.var_ext_limiter.get())
+            summary = " • ".join(parts)
+            tip = f"Active Red Book Audio CD settings:\n{summary}\n\nClick 'PCM & DSP Settings...' to edit."
         else:
             rate = "352.8 kHz" if fmt == "DXD (352.8k/24)" else self.var_ext_rate.get()
             parts = [rate, f"Gain {self.var_ext_gain.get()}", f"LPF {self.var_ext_lpf.get()}"]
@@ -626,10 +648,11 @@ class ExtractTabMixin:
             tracks = list(area.tracks)
 
         fmt = EXT_FMT_MAP.get(self.var_ext_fmt.get(), "dsf")
-        pcm_rate = 352800 if fmt == "dxd" else PCM_RATE_MAP.get(self.var_ext_rate.get(), 88200)
+        pcm_rate = 352800 if fmt == "dxd" else (44100 if fmt == "cd_redbook" else PCM_RATE_MAP.get(self.var_ext_rate.get(), 88200))
         pcm_gain_db = PCM_GAIN_MAP.get(self.var_ext_gain.get(), 0.0)
         pcm_lpf_hz = PCM_LPF_MAP.get(self.var_ext_lpf.get(), None)
         limiter_mode = PCM_LIMITER_MAP.get(self.var_ext_limiter.get(), "off")
+        cd_dither = CD_DITHER_GUI_MAP.get(self.var_ext_cd_dither.get(), "tpdf") if hasattr(self, "var_ext_cd_dither") else "tpdf"
         filename_template = self.var_ext_template.get().strip() or DEFAULT_FILENAME_TEMPLATE
         write_replaygain = bool(self.var_ext_rg.get())
         gen_cue = self.var_ext_cue.get()
@@ -652,6 +675,7 @@ class ExtractTabMixin:
         self.btn_ext_sel.configure(state="disabled")
         self.btn_ext_all.configure(state="disabled", text="Extracting...")
         self.btn_ext_cancel.configure(state="normal")
+        self.btn_ext_burn_cd.configure(state="disabled")
         self.ext_progress.set(0)
 
         def on_prog(step, total, msg):
@@ -684,6 +708,7 @@ class ExtractTabMixin:
                     target_lufs=target_lufs,
                     lufs_mode=lufs_mode,
                     deemphasis=deemphasis,
+                    cd_dither=cd_dither,
                 )
                 self.after(0, lambda: self._on_extract_done(out_dir, len(files), fmt, None))
             except Exception as exc:
@@ -706,6 +731,10 @@ class ExtractTabMixin:
             messagebox.showerror("Extraction Failed", str(error))
         else:
             self.last_ext_dir = out_dir
+            if fmt == "cd_redbook":
+                cue_cands = [os.path.join(out_dir, fn) for fn in os.listdir(out_dir) if fn.lower().endswith(".cue")] if os.path.isdir(out_dir) else []
+                self.last_ext_cd_cue = cue_cands[0] if cue_cands else out_dir
+                self.btn_ext_burn_cd.configure(state="normal")
             self.ext_progress.set(1.0)
             ext_lbl = _format_extension(fmt)
             self.var_ext_status.set(f"Extracted {count} track(s) as .{ext_lbl} to {out_dir}")
