@@ -110,6 +110,15 @@ def load_sdm_details() -> Tuple[Optional[ctypes.CDLL], bool, bool, bool]:
                 dll.dvd_edc_verify_buffer.restype = ctypes.c_size_t
                 dll.dvd_edc_verify_buffer.argtypes = [ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t]
                 has_edc = True
+            if hasattr(dll, "sdm_polyphase_upsample_8x"):
+                dll.sdm_polyphase_upsample_8x.restype = None
+                dll.sdm_polyphase_upsample_8x.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
 
             _SDM_DLL = dll
             _SDM_HAS_EX = has_ex

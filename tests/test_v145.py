@@ -21,6 +21,7 @@ from sacd_studio.core.dsd_reader import (
     _polyphase_upsample_8x,
     iter_dsf_planar_chunks,
     iter_pcm_float32_chunks,
+    iter_pcm_modulated_dsd_chunks,
     probe_dsd_track,
 )
 from sacd_studio.core.sacd_builder import (
@@ -160,6 +161,13 @@ def test_2_streaming_memory_optimization_and_chunk_parity():
         assert len(got) == len(ref)
         assert np.max(np.abs(got - ref)) < 1e-12
 
+    # 1b. Parallel C 8x FIR parity on large signal
+    big_sig = rng.uniform(-0.5, 0.5, size=80000).astype(np.float64)
+    ref_big = _polyphase_upsample_8x(big_sig, half_taps=16, window="kaiser", beta=9.0, workers=1)
+    par_big = _polyphase_upsample_8x(big_sig, half_taps=16, window="kaiser", beta=9.0, workers=4)
+    assert len(par_big) == len(ref_big)
+    assert np.max(np.abs(par_big - ref_big)) < 1e-12
+
     # 2. StreamingDeemphasisFilter parity
     pcm = rng.uniform(-0.4, 0.4, size=(4096, 2)).astype(np.float32)
     de_ref = apply_deemphasis_pcm(pcm, sample_rate=352800.0)
@@ -215,7 +223,27 @@ def test_2_streaming_memory_optimization_and_chunk_parity():
         pcm_tiny = np.zeros((1000, 2), dtype=np.float32)
         b1 = mod.process_chunk(pcm_tiny[:400], is_last=False)
         b2 = mod.process_chunk(pcm_tiny[400:], is_last=True)
+        mod.close()
         assert len(b1[0]) + len(b2[0]) == 1000
+
+        # 8b. Overlap-warmed multi-core SDM slicing exact byte count & parity
+        wav_st = _make_wav(os.path.join(tmp, "st_slice.wav"), 44100, 2, 0.9, 1000.0, 0.25)
+        seq_frames = sum(c.shape[0] for c, _ in iter_pcm_float32_chunks(wav_st, 2, chunk_sec=0.25, dsd_preset="fast"))
+        sliced_chunks = list(
+            iter_pcm_modulated_dsd_chunks(
+                wav_st,
+                src_channels=2,
+                out_channels=2,
+                dsd_preset="fast",
+                chunk_sec=0.25,
+                overlap_frames=8820,
+                workers=4,
+            )
+        )
+        assert len(sliced_chunks) >= 3
+        assert sum(nf for _, nf in sliced_chunks) == seq_frames
+        assert sum(len(ch[0]) for ch, _ in sliced_chunks) == seq_frames
+        assert sum(len(ch[1]) for ch, _ in sliced_chunks) == seq_frames
 
         # 9. Multi-track 5.1 -> Dual-Area ISO streaming build + memory baseline check
         t1 = probe_dsd_track(wav_51)
