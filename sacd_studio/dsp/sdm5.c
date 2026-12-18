@@ -495,3 +495,58 @@ EXPORT size_t dvd_edc_verify_buffer(const uint8_t *buf, size_t n_sectors) {
     }
     return errors;
 }
+
+/*
+ * 8x Polyphase FIR Upsampler (352.8 kHz -> 2.8224 MHz).
+ * `padded` has length `emit_n + branch_stride - 1`.
+ * `rev_branches` is an 8 x branch_stride row-major array of reversed, unity-normalized taps.
+ * Outputs `emit_n * 8` interleaved float64 samples into `out`.
+ */
+EXPORT void sdm_polyphase_upsample_8x(
+    const double *padded,
+    size_t emit_n,
+    const double *rev_branches,
+    int branch_stride,
+    double *out
+) {
+    if (!padded || !rev_branches || !out || emit_n == 0 || branch_stride <= 0) {
+        return;
+    }
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
+    const double *b0 = rev_branches + 0 * branch_stride;
+    const double *b1 = rev_branches + 1 * branch_stride;
+    const double *b2 = rev_branches + 2 * branch_stride;
+    const double *b3 = rev_branches + 3 * branch_stride;
+    const double *b4 = rev_branches + 4 * branch_stride;
+    const double *b5 = rev_branches + 5 * branch_stride;
+    const double *b6 = rev_branches + 6 * branch_stride;
+    const double *b7 = rev_branches + 7 * branch_stride;
+
+    for (size_t i = 0; i < emit_n; ++i) {
+        const double *xp = padded + i;
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        double a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        for (int j = 0; j < branch_stride; ++j) {
+            double x = xp[j];
+            a0 += x * b0[j];
+            a1 += x * b1[j];
+            a2 += x * b2[j];
+            a3 += x * b3[j];
+            a4 += x * b4[j];
+            a5 += x * b5[j];
+            a6 += x * b6[j];
+            a7 += x * b7[j];
+        }
+        double *dst = out + i * 8u;
+        dst[0] = a0;
+        dst[1] = a1;
+        dst[2] = a2;
+        dst[3] = a3;
+        dst[4] = a4;
+        dst[5] = a5;
+        dst[6] = a6;
+        dst[7] = a7;
+    }
+    sdm_restore_fp_mode(fp_saved);
+}
+

@@ -1120,7 +1120,8 @@ class CreateTabMixin:
         self.progress.set(0)
 
         def on_progress(step, total, msg):
-            self.after(0, lambda: (self.progress.set(step / max(1, total)), self.var_status.set(msg)))
+            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
+            self.after(0, lambda f=frac, m=msg: (self.progress.set(f), self.var_status.set(m)))
 
         def worker():
             try:

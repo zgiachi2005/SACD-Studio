@@ -7,12 +7,15 @@ PCM inputs (.flac / .wav) are resampled to 2.8224 MHz and sigma-delta modulated 
 import ctypes
 import json
 import os
+import queue
 import re
 import struct
 import subprocess
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, Generator, Iterator, List, Optional, Tuple
 
 import numpy as np
@@ -164,21 +167,91 @@ def _ffmpeg_has_soxr(ffmpeg_path: str) -> bool:
     return _FFMPEG_SOXR_CACHE
 
 
-def _polyphase_upsample_8x(sig: np.ndarray, half_taps: int = 8, window: str = "blackman", beta: float = 9.0) -> np.ndarray:
-    """Pure-NumPy 8x windowed-sinc polyphase FIR low-pass upsampler (Blackman or Kaiser window)."""
+@lru_cache(maxsize=16)
+def _get_polyphase_8x_taps(half_taps: int = 8, window: str = "blackman", beta: float = 9.0):
+    """Return `(branches_list, rev_matrix_2d, branch_stride)` for 8x polyphase FIR."""
     up = 8
-    n_taps = 2 * half_taps * up + 1
-    k = np.arange(n_taps, dtype=np.float64) - half_taps * up
-    win = np.kaiser(n_taps, beta) if window == "kaiser" else np.blackman(n_taps)
+    h_taps = max(1, int(half_taps))
+    n_taps = 2 * h_taps * up + 1
+    k = np.arange(n_taps, dtype=np.float64) - h_taps * up
+    win = np.kaiser(n_taps, float(beta)) if window == "kaiser" else np.blackman(n_taps)
     h = np.sinc(k / up) * win
-    # Normalize each polyphase branch for exact unity DC gain
-    padded = np.pad(sig.astype(np.float64), (half_taps, half_taps), mode="edge")
-    out = np.empty((len(sig), up), dtype=np.float64)
+
+    branch_stride = 2 * h_taps + 1
+    branches: List[np.ndarray] = []
+    rev_mat = np.zeros((up, branch_stride), dtype=np.float64)
     for phase in range(up):
-        taps = h[phase::up]
-        taps = taps / np.sum(taps)
-        out[:, phase] = np.convolve(padded, taps, mode="valid")[: len(sig)]
-    return out.ravel()
+        taps = h[phase::up].copy()
+        taps /= np.sum(taps)
+        branches.append(taps)
+        rev_mat[phase, : len(taps)] = taps[::-1]
+    return branches, np.ascontiguousarray(rev_mat, dtype=np.float64), branch_stride
+
+
+def _run_polyphase_8x_c(
+    padded: np.ndarray,
+    emit_n: int,
+    branches: List[np.ndarray],
+    rev_mat: np.ndarray,
+    branch_stride: int,
+    workers: int = 1,
+    pool: Optional[ThreadPoolExecutor] = None,
+) -> np.ndarray:
+    """Execute 8x polyphase FIR using native C kernel (optionally parallelized across time slices)."""
+    if emit_n <= 0:
+        return np.empty(0, dtype=np.float64)
+
+    sdm5 = _load_sdm5_dll()
+    if sdm5 is not None and hasattr(sdm5, "sdm_polyphase_upsample_8x"):
+        padded_c = np.ascontiguousarray(padded, dtype=np.float64)
+        out = np.empty(emit_n * 8, dtype=np.float64)
+        rev_ptr = rev_mat.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        pad_addr = padded_c.ctypes.data
+        out_addr = out.ctypes.data
+        eff_w = min(max(1, int(workers)), 16)
+
+        if eff_w > 1 and emit_n >= 65536:
+            step = (emit_n + eff_w - 1) // eff_w
+            slices = [(s, min(emit_n, s + step)) for s in range(0, emit_n, step)]
+
+            def _run_slice(se: Tuple[int, int]) -> None:
+                s, e = se
+                p_ptr = ctypes.cast(pad_addr + s * 8, ctypes.POINTER(ctypes.c_double))
+                o_ptr = ctypes.cast(out_addr + s * 64, ctypes.POINTER(ctypes.c_double))
+                sdm5.sdm_polyphase_upsample_8x(p_ptr, e - s, rev_ptr, branch_stride, o_ptr)
+
+            if pool is not None:
+                list(pool.map(_run_slice, slices))
+            else:
+                with ThreadPoolExecutor(max_workers=len(slices)) as local_pool:
+                    list(local_pool.map(_run_slice, slices))
+        else:
+            sdm5.sdm_polyphase_upsample_8x(
+                padded_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                emit_n,
+                rev_ptr,
+                branch_stride,
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        return out
+
+    out_2d = np.empty((emit_n, 8), dtype=np.float64)
+    for phase, taps in enumerate(branches):
+        out_2d[:, phase] = np.convolve(padded, taps, mode="valid")[:emit_n]
+    return out_2d.ravel()
+
+
+def _polyphase_upsample_8x(
+    sig: np.ndarray,
+    half_taps: int = 8,
+    window: str = "blackman",
+    beta: float = 9.0,
+    workers: int = 1,
+) -> np.ndarray:
+    """8x windowed-sinc polyphase FIR low-pass upsampler (C-accelerated with NumPy fallback)."""
+    branches, rev_mat, branch_stride = _get_polyphase_8x_taps(half_taps, window, beta)
+    padded = np.pad(sig.astype(np.float64), (half_taps, half_taps), mode="edge")
+    return _run_polyphase_8x_c(padded, len(sig), branches, rev_mat, branch_stride, workers=workers)
 
 
 @dataclass
@@ -1549,15 +1622,9 @@ class StreamingPolyphaseUpsampler8x:
     def __init__(self, half_taps: int = 16, window: str = "kaiser", beta: float = 9.0):
         self.up = 8
         self.half_taps = max(1, int(half_taps))
-        n_taps = 2 * self.half_taps * self.up + 1
-        k = np.arange(n_taps, dtype=np.float64) - self.half_taps * self.up
-        win = np.kaiser(n_taps, float(beta)) if window == "kaiser" else np.blackman(n_taps)
-        h = np.sinc(k / self.up) * win
-        self._branches: List[np.ndarray] = []
-        for phase in range(self.up):
-            taps = h[phase:: self.up].copy()
-            taps /= np.sum(taps)
-            self._branches.append(taps)
+        self._branches, self._rev_mat, self._branch_stride = _get_polyphase_8x_taps(
+            self.half_taps, window, float(beta)
+        )
         self._buf: Optional[np.ndarray] = None
         self._started = False
 
@@ -1565,7 +1632,13 @@ class StreamingPolyphaseUpsampler8x:
         self._buf = None
         self._started = False
 
-    def process_chunk(self, sig: np.ndarray, is_last: bool = False) -> np.ndarray:
+    def process_chunk(
+        self,
+        sig: np.ndarray,
+        is_last: bool = False,
+        workers: int = 1,
+        pool: Optional[ThreadPoolExecutor] = None,
+    ) -> np.ndarray:
         arr = np.asarray(sig, dtype=np.float64).ravel()
         h = self.half_taps
 
@@ -1597,10 +1670,15 @@ class StreamingPolyphaseUpsampler8x:
         if emit_n <= 0:
             return np.empty(0, dtype=np.float64)
 
-        out = np.empty((emit_n, self.up), dtype=np.float64)
-        for phase, taps in enumerate(self._branches):
-            out[:, phase] = np.convolve(padded, taps, mode="valid")[:emit_n]
-        return out.ravel()
+        return _run_polyphase_8x_c(
+            padded,
+            emit_n,
+            self._branches,
+            self._rev_mat,
+            self._branch_stride,
+            workers=workers,
+            pool=pool,
+        )
 
 
 class StreamingDsdModulator:
@@ -1624,6 +1702,11 @@ class StreamingDsdModulator:
         self.use_custom = bool(custom_profile is not None and self.sdm5 is not None and _SDM_HAS_CUSTOM)
         self.eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
         self._chunk_pcm = 352800
+        self._pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=min(max(self.channels, self.eff_workers), 16))
+            if (self.sdm5 is not None and self.eff_workers > 1)
+            else None
+        )
 
         self._c_arr = None
         self._g_arr = None
@@ -1670,7 +1753,18 @@ class StreamingDsdModulator:
         for u in self.upsamplers:
             u.reset()
 
-    def _run_channel(self, c: int, ch_sig: np.ndarray, is_last: bool) -> bytes:
+    def close(self) -> None:
+        if self._pool is not None:
+            try:
+                self._pool.shutdown(wait=False)
+            except Exception:
+                pass
+            self._pool = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _run_channel(self, c: int, ch_sig: np.ndarray, is_last: bool, fir_workers: int = 1) -> bytes:
         n_frames = ch_sig.shape[0]
         out_buf = bytearray()
         upsampler = self.upsamplers[c]
@@ -1684,7 +1778,12 @@ class StreamingDsdModulator:
                 steps.append((ch_sig[start:end], is_last and (end >= n_frames)))
 
         for seg, seg_last in steps:
-            up = upsampler.process_chunk(seg, is_last=seg_last)
+            up = upsampler.process_chunk(
+                seg,
+                is_last=seg_last,
+                workers=fir_workers,
+                pool=self._pool if fir_workers > 1 else None,
+            )
             n_up = (len(up) // 8) * 8
             if n_up == 0:
                 del up
@@ -1757,10 +1856,10 @@ class StreamingDsdModulator:
         if n_frames == 0 and not is_last:
             return [b"" for _ in range(self.channels)]
 
-        if self.sdm5 is not None and ch > 1 and n_frames >= 35280 and self.eff_workers > 1:
-            with ThreadPoolExecutor(max_workers=min(ch, self.eff_workers)) as pool:
-                return list(pool.map(lambda c: self._run_channel(c, arr[:, c], is_last), range(ch)))
-        return [self._run_channel(c, arr[:, c], is_last) for c in range(ch)]
+        if self._pool is not None and ch > 1 and n_frames >= 35280 and self.eff_workers > 1:
+            return list(self._pool.map(lambda c: self._run_channel(c, arr[:, c], is_last, fir_workers=1), range(ch)))
+        fir_w = self.eff_workers if (ch == 1 and self.eff_workers > 1) else 1
+        return [self._run_channel(c, arr[:, c], is_last, fir_workers=fir_w) for c in range(ch)]
 
 
 def _read_exact(stream, n_bytes: int) -> bytes:
@@ -1869,43 +1968,81 @@ def iter_pcm_float32_chunks(
 
     err_thread = threading.Thread(target=_drain_stderr, daemon=True)
     err_thread.start()
-    yielded_any = False
+
+    q: "queue.Queue[Tuple[str, object]]" = queue.Queue(maxsize=3)
+    stop_prefetch = threading.Event()
+
+    def _put_item(kind: str, val: object) -> bool:
+        while not stop_prefetch.is_set() and (cancel_event is None or not cancel_event.is_set()):
+            try:
+                q.put((kind, val), timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _prefetch_worker():
+        try:
+            assert proc.stdout is not None
+            pending_arr: Optional[np.ndarray] = None
+            emitted = False
+            while not stop_prefetch.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                raw_b = _read_exact(proc.stdout, bytes_per_chunk)
+                if not raw_b:
+                    break
+                arr = _transform_chunk(raw_b)
+                del raw_b
+                if arr is None:
+                    continue
+                if pending_arr is not None:
+                    out = limiter.process_chunk(pending_arr, is_last=False) if limiter is not None else pending_arr
+                    if out.shape[0] > 0:
+                        emitted = True
+                        if not _put_item("chunk", (out, False)):
+                            return
+                pending_arr = arr
+
+            if pending_arr is not None:
+                out = limiter.process_chunk(pending_arr, is_last=True) if limiter is not None else pending_arr
+                emitted = True
+                _put_item("chunk", (out, True))
+
+            proc.wait()
+            err_thread.join(timeout=2.0)
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if proc.returncode != 0:
+                err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"FFmpeg decode failed for '{os.path.basename(path)}': {err_txt}")
+            if not emitted:
+                raise ValueError(f"Decoded 0 audio samples from '{os.path.basename(path)}'.")
+            _put_item("done", None)
+        except Exception as exc:
+            _put_item("err", exc)
+
+    pre_thread = threading.Thread(target=_prefetch_worker, daemon=True)
+    pre_thread.start()
+
     completed_ok = False
     try:
-        assert proc.stdout is not None
-        pending_arr: Optional[np.ndarray] = None
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 return
-            raw_b = _read_exact(proc.stdout, bytes_per_chunk)
-            if not raw_b:
-                break
-            arr = _transform_chunk(raw_b)
-            if arr is None:
+            try:
+                kind, val = q.get(timeout=0.05)
+            except queue.Empty:
                 continue
-            if pending_arr is not None:
-                out = limiter.process_chunk(pending_arr, is_last=False) if limiter is not None else pending_arr
-                if out.shape[0] > 0:
-                    yielded_any = True
-                    yield out, False
-            pending_arr = arr
-
-        if pending_arr is not None:
-            out = limiter.process_chunk(pending_arr, is_last=True) if limiter is not None else pending_arr
-            yielded_any = True
-            yield out, True
-
-        proc.wait()
-        err_thread.join(timeout=2.0)
-        if cancel_event is not None and cancel_event.is_set():
-            return
-        if proc.returncode != 0:
-            err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"FFmpeg decode failed for '{os.path.basename(path)}': {err_txt}")
-        if not yielded_any:
-            raise ValueError(f"Decoded 0 audio samples from '{os.path.basename(path)}'.")
-        completed_ok = True
+            if kind == "chunk":
+                yield val  # type: ignore[misc]
+            elif kind == "done":
+                completed_ok = True
+                break
+            elif kind == "err":
+                raise val  # type: ignore[misc]
     finally:
+        stop_prefetch.set()
         if not completed_ok and proc.poll() is None:
             try:
                 proc.terminate()
@@ -1925,6 +2062,172 @@ def iter_pcm_float32_chunks(
                 proc.stderr.close()
             except Exception:
                 pass
+        pre_thread.join(timeout=2.0)
+
+
+def iter_pcm_modulated_dsd_chunks(
+    path: str,
+    src_channels: int,
+    out_channels: int,
+    start_sec: float = 0.0,
+    end_sec: Optional[float] = None,
+    sdm_order: str = "5th",
+    sdm_dither: str = "tpdf",
+    dsd_preset: str = "balanced",
+    custom_profile: Optional[dict] = None,
+    downmix_stereo: bool = False,
+    dc_block: bool = False,
+    phase_invert: bool = False,
+    channel_map: str = "default",
+    hdcd_mode: str = "off",
+    deemphasis: bool = False,
+    gain_db: float = 0.0,
+    pre_sdm_limiter: str = "off",
+    chunk_sec: float = 4.0,
+    overlap_frames: int = 352800,
+    workers: int = 0,
+    cancel_event=None,
+) -> Generator[Tuple[List[bytes], int], None, None]:
+    """
+    Decode PCM via async FFmpeg prefetch and modulate to DSD64 across multiple cores
+    using overlap-warmed time slicing (1.0s FIR+SDM warm-up prefix + 32-sample FIR lookahead).
+    Yields `(ch_dsd_bytes, pcm_frames_in_chunk)` in exact sample order with bounded RAM.
+    """
+    if workers and workers > 0:
+        slice_workers = min(16, int(workers))
+    else:
+        slice_workers = min(16, max(1, os.cpu_count() or 4))
+
+    if slice_workers <= 1:
+        mod = StreamingDsdModulator(
+            channels=out_channels,
+            sdm_order=sdm_order,
+            sdm_dither=sdm_dither,
+            dsd_preset=dsd_preset,
+            custom_profile=custom_profile,
+            workers=1,
+        )
+        try:
+            for pcm_chunk, is_last in iter_pcm_float32_chunks(
+                path,
+                src_channels,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                dsd_preset=dsd_preset,
+                downmix_stereo=downmix_stereo,
+                dc_block=dc_block,
+                phase_invert=phase_invert,
+                channel_map=channel_map,
+                hdcd_mode=hdcd_mode,
+                deemphasis=deemphasis,
+                gain_db=gain_db,
+                pre_sdm_limiter=pre_sdm_limiter,
+                chunk_sec=chunk_sec,
+                cancel_event=cancel_event,
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                nf = pcm_chunk.shape[0]
+                yield mod.process_chunk(pcm_chunk, is_last=is_last), nf
+                del pcm_chunk
+        finally:
+            mod.close()
+        return
+
+    ov_n = max(64, int(overlap_frames))
+    right_ctx_n = 64
+
+    def _mod_slice(work_pcm: np.ndarray, warm_len: int, core_len: int) -> List[bytes]:
+        m = StreamingDsdModulator(
+            channels=out_channels,
+            sdm_order=sdm_order,
+            sdm_dither=sdm_dither,
+            dsd_preset=dsd_preset,
+            custom_profile=custom_profile,
+            workers=1,
+        )
+        try:
+            out_ch = m.process_chunk(work_pcm, is_last=True)
+            return [c[warm_len : warm_len + core_len] for c in out_ch]
+        finally:
+            m.close()
+
+    pcm_iter = iter_pcm_float32_chunks(
+        path,
+        src_channels,
+        start_sec=start_sec,
+        end_sec=end_sec,
+        dsd_preset=dsd_preset,
+        downmix_stereo=downmix_stereo,
+        dc_block=dc_block,
+        phase_invert=phase_invert,
+        channel_map=channel_map,
+        hdcd_mode=hdcd_mode,
+        deemphasis=deemphasis,
+        gain_db=gain_db,
+        pre_sdm_limiter=pre_sdm_limiter,
+        chunk_sec=chunk_sec,
+        cancel_event=cancel_event,
+    )
+
+    prev_tail: Optional[np.ndarray] = None
+    pending_cur: Optional[np.ndarray] = None
+    in_flight: List[Tuple[object, int]] = []
+
+    with ThreadPoolExecutor(max_workers=slice_workers) as pool:
+        try:
+            for nxt_chunk, _is_last in pcm_iter:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                if pending_cur is None:
+                    pending_cur = nxt_chunk
+                    continue
+
+                parts: List[np.ndarray] = []
+                warm_len = 0
+                if prev_tail is not None and prev_tail.shape[0] > 0:
+                    parts.append(prev_tail)
+                    warm_len = prev_tail.shape[0]
+                parts.append(pending_cur)
+                right_len = min(right_ctx_n, nxt_chunk.shape[0])
+                if right_len > 0:
+                    parts.append(nxt_chunk[:right_len])
+                work_pcm = np.concatenate(parts, axis=0) if len(parts) > 1 else pending_cur
+                core_len = pending_cur.shape[0]
+                in_flight.append((pool.submit(_mod_slice, work_pcm, warm_len, core_len), core_len))
+
+                if core_len >= ov_n:
+                    prev_tail = pending_cur[-ov_n:].copy()
+                elif prev_tail is not None:
+                    prev_tail = np.concatenate([prev_tail, pending_cur], axis=0)[-ov_n:].copy()
+                else:
+                    prev_tail = pending_cur.copy()
+                pending_cur = nxt_chunk
+
+                while len(in_flight) >= slice_workers:
+                    fut, nf = in_flight.pop(0)
+                    yield fut.result(), nf  # type: ignore[union-attr]
+
+            if pending_cur is not None and (cancel_event is None or not cancel_event.is_set()):
+                parts = []
+                warm_len = 0
+                if prev_tail is not None and prev_tail.shape[0] > 0:
+                    parts.append(prev_tail)
+                    warm_len = prev_tail.shape[0]
+                parts.append(pending_cur)
+                work_pcm = np.concatenate(parts, axis=0) if len(parts) > 1 else pending_cur
+                core_len = pending_cur.shape[0]
+                in_flight.append((pool.submit(_mod_slice, work_pcm, warm_len, core_len), core_len))
+                prev_tail = None
+                pending_cur = None
+
+            while in_flight:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                fut, nf = in_flight.pop(0)
+                yield fut.result(), nf  # type: ignore[union-attr]
+        finally:
+            pcm_iter.close()
 
 
 def iter_dsf_planar_chunks(
