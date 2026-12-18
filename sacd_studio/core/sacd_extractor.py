@@ -49,7 +49,7 @@ _ISRC_SYNTAX_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{3}\d{7}$")
 
 def _format_extension(fmt: str) -> str:
     f = (fmt or "dsf").strip().lower().lstrip(".")
-    if f in ("wav32f", "dxd"):
+    if f in ("wav32f", "dxd", "cd_redbook"):
         return "wav"
     if f == "alac":
         return "m4a"
@@ -1276,15 +1276,39 @@ def extract_sacd_tracks(
     target_lufs: Optional[float] = None,
     lufs_mode: str = "album",
     deemphasis: bool = False,
+    cd_dither: str = "tpdf",
 ) -> List[str]:
     """
     Extract multiple tracks with optional cover art embedding, dynamic naming templates,
     CUE sheet generation, PCM gain/LPF/limiter/soft-clipper, IEC 60908 de-emphasis,
-    Target LUFS normalization, BS.775 downmix/DSP, DXD/wav32f/ALAC/AIFF,
+    Target LUFS normalization, BS.775 downmix/DSP, DXD/wav32f/ALAC/AIFF/Red Book CD,
     ReplayGain + DR14 tagging, embedded FLAC CUE, single-file gapless album output, and multi-core parallelism.
     """
     os.makedirs(output_dir, exist_ok=True)
     fmt = fmt.lower()
+    if fmt == "cd_redbook":
+        from sacd_studio.core.cd_exporter import CdExportCancelledError, export_sacd_iso_to_redbook_cd
+
+        a_idx = disc.areas.index(area) if area in disc.areas else 0
+        t_indices = [t.index for t in tracks]
+        cg = limiter_mode if (limiter_mode or "auto_safe") in ("auto_safe", "limiter", "soft_clip", "off") else "auto_safe"
+        try:
+            res = export_sacd_iso_to_redbook_cd(
+                iso_path=disc.iso_path,
+                output_dir=output_dir,
+                area_index=a_idx,
+                track_indices=t_indices,
+                gain_db=float(pcm_gain_db),
+                dither_mode=cd_dither,
+                clip_guard=cg,
+                generate_cue=generate_cue,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+        except CdExportCancelledError as exc:
+            raise ExtractCancelledError(str(exc)) from exc
+        return list(res["wav_files"])  # type: ignore[arg-type]
+
     resolved_cover = cover_path if (cover_path and os.path.isfile(cover_path)) else find_cover_art_near(disc.iso_path)
 
     if single_file_album:

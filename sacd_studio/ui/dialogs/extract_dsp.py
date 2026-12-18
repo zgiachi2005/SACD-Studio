@@ -12,6 +12,7 @@ from sacd_studio.ui.theme import (
     BORDER,
     BTN_SEC,
     BTN_SEC_HOVER,
+    CD_DITHER_GUI_MAP,
     CH_MAP_GUI_MAP,
     DOWNMIX_GUI_MAP,
     LUFS_MODE_GUI_MAP,
@@ -40,6 +41,7 @@ class ExtractDspDialog(ctk.CTkToplevel):
         fmt_val = app_ref.var_ext_fmt.get()
         is_pcm = fmt_val in PCM_EXT_LABELS
         is_dxd = (fmt_val == "DXD (352.8k/24)")
+        is_cd = fmt_val in ("Audio CD", "Red Book Audio CD (16b/44.1k + CUE)")
         st_pcm = "normal" if is_pcm else "disabled"
         rates = (
             ["44.1 kHz", "88.2 kHz", "96 kHz", "176.4 kHz", "352.8 kHz (DXD)"]
@@ -85,7 +87,7 @@ class ExtractDspDialog(ctk.CTkToplevel):
             width=180, height=28, corner_radius=6,
             fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         )
-        opt_rate.configure(state="normal" if (is_pcm and not is_dxd) else "disabled")
+        opt_rate.configure(state="normal" if (is_pcm and not is_dxd and not is_cd) else "disabled")
         opt_rate.pack(side="left")
 
         r_gain = self._make_row(
@@ -165,6 +167,18 @@ class ExtractDspDialog(ctk.CTkToplevel):
             chk_de,
             "Applies the exact IEC 60908 (50/15 µs) Red Book de-emphasis curve when extracting PCM from pre-emphasized transfers.",
         )
+
+        r_cdd = self._make_row(
+            cat_loud, 3, "CD Dither (16-bit):",
+            "Dither mode used when exporting Red Book Audio CD (16-bit / 44.1 kHz + CUE):\n• TPDF: Flat triangular dither.\n• Noise-Shaped TPDF: Pushes noise above 15 kHz.\n• None: Direct rounding.",
+        )
+        opt_cdd = ctk.CTkOptionMenu(
+            r_cdd, values=list(CD_DITHER_GUI_MAP.keys()), variable=app_ref.var_ext_cd_dither,
+            width=180, height=28, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        )
+        opt_cdd.configure(state="normal" if is_cd else "disabled")
+        opt_cdd.pack(side="left")
 
         # --- Category 3: Channel & Signal Conditioning ---
         cat_sig = self._make_category(scroll, 2, "3. Channel & Signal Conditioning")
@@ -268,6 +282,7 @@ class ExtractDspDialog(ctk.CTkToplevel):
         self.app_ref.var_ext_dc_block.set(False)
         self.app_ref.var_ext_phase_invert.set(False)
         self.app_ref.var_ext_ch_map.set("Default Layout")
+        self.app_ref.var_ext_cd_dither.set("TPDF")
 
     def _on_close(self):
         try:

@@ -8,6 +8,7 @@ on:
       - "v1.20"
       - "v1.30"
       - "v1.40"
+      - "v1.50"
     tags:
       - "v*"
   workflow_dispatch:
@@ -60,7 +61,7 @@ jobs:
             throw "ffmpeg.exe must NOT be placed inside bin/ before PyInstaller packaging."
           }
 
-      - name: Run full pytest suite (v1.20 + v1.30 + v1.40)
+      - name: Run full pytest suite (v1.20 + v1.30 + v1.40 + v1.50)
         run: pytest -v
 
       - name: Compile portable SACD Studio.exe
@@ -85,7 +86,7 @@ jobs:
       - name: Upload portable EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SACD-Studio-v1.40-Windows-Portable
+          name: SACD-Studio-v1.50-Windows-Portable
           path: |
             dist/SACD Studio.exe
             dist/SACD Studio.exe.sha256
@@ -103,13 +104,12 @@ jobs:
             gh release upload $tag "dist\SACD Studio.exe" "dist\SACD Studio.exe.sha256" --clobber
           } else {
             $notes = @(
-              "## SACD Studio v1.30 — Mastering & Archival Suite (Portable Windows x64)",
-              "- **Basic Mode | Expert Mode** sidebar toggle (clean streamlined defaults vs full mastering workstation)",
-              "- **8th-Order CLANS** & user-loadable **Custom SDM JSON** profiles (`sdm5.dll`), plus **Direct DSD128/256/512 -> DSD64** `.dsf`/`.wv` transcoder",
-              "- **Ultrasonic Spectrum (`0–120 kHz`) + Waveform/Clip Analyzer**, **TT-DR14 / Crest Factor**, PNG export & **SDM Curve Overlay**",
-              "- **DXD (`352.8 kHz/24`)**, **WAV 32-bit float**, **ALAC (`.m4a`)**, **AIFF**, **ITU BS.775 `5.1->2.0` Downmix**, **DC Block**, **Phase Invert**, & **Channel Remap**",
-              "- **Bit-Exact Canonical DSD SHA-256 & MD5 Fingerprinting** (`ISO == DSF == DFF == WV`), C-accelerated **2,064B DVD-ROM EDC** verifier, & **Scarlet Book Linter**",
-              "- **Lossless ISO-to-ISO Track Compilation**, **MusicBrainz + Cover Art Archive Lookup**, **Multi-Core Pool**, **A/B Mastering Audition**, **Watch Folder**, `.sacdbatch` queue files, & **1-click SHA-256 Verified Self-Updater**"
+              "## SACD Studio v1.50 — Mastering, Red Book CD & Disc Burning Suite (Portable Windows x64)",
+              "- **Tabbed Authoring & DSP Settings Dialog**: Decluttered Output & Authoring panel with clickable active DSP summary pill and 3 categorized tabs (`Sigma-Delta & Resampling`, `Loudness & Multichannel`, `Disc & Authoring`)",
+              "- **Streaming ISO Build Pipeline**: Bounded-RAM chunked PCM/DSD/DST processing and incremental sector writes for long multichannel albums",
+              "- **Direct Disc Burning (`SACD-R` & `Audio CD`)**: Native Windows IMAPI2 COM burning (zero external binaries) for `.iso` to DVD-R/DVD+R/DL and `.cue`/WAV to Red Book CD-R",
+              "- **SACD to Red Book Audio CD (`16-bit / 44.1 kHz + CUE`)**: Multi-stage Kaiser FIR anti-aliasing (>120 dB stopband), automatic BS.775 2.0 downmix, 4x True Peak clip guard, stateful TPDF / Noise-Shaped TPDF dithering, and 588-sample CD-DA sector alignment",
+              "- **Batch DR Meter**: Per-track L/R DR, Left/Right Peaks, and Official Album DR `.txt` report export"
             ) -join "`n"
             gh release create $tag "dist\SACD Studio.exe" "dist\SACD Studio.exe.sha256" --title "SACD Studio $tag" --notes $notes
           }

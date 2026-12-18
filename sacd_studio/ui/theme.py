@@ -45,12 +45,18 @@ PCM_RATE_MAP = {
     "176.4 kHz": 176400,
     "352.8 kHz (DXD)": 352800,
 }
-BASIC_EXT_FMTS = ["DSF (.dsf)", "DFF (.dff)", "WV (.wv)", "FLAC (24-bit)", "WAV (24-bit)"]
-EXPERT_EXT_FMTS = BASIC_EXT_FMTS + [
+BASIC_EXT_FMTS = ["DSF (.dsf)", "DFF (.dff)", "WV (.wv)", "FLAC (24-bit)", "WAV (24-bit)", "Audio CD"]
+EXPERT_EXT_FMTS = [
+    "DSF (.dsf)",
+    "DFF (.dff)",
+    "WV (.wv)",
+    "FLAC (24-bit)",
+    "WAV (24-bit)",
     "WAV (32-bit float)",
     "DXD (352.8k/24)",
     "ALAC (.m4a)",
     "AIFF (24-bit)",
+    "Red Book Audio CD (16b/44.1k + CUE)",
 ]
 EXT_FMT_MAP = {
     "DSF (.dsf)": "dsf",
@@ -58,12 +64,39 @@ EXT_FMT_MAP = {
     "WV (.wv)": "wv",
     "FLAC (24-bit)": "flac",
     "WAV (24-bit)": "wav",
+    "Audio CD": "cd_redbook",
     "WAV (32-bit float)": "wav32f",
     "DXD (352.8k/24)": "dxd",
     "ALAC (.m4a)": "alac",
     "AIFF (24-bit)": "aiff",
+    "Red Book Audio CD (16b/44.1k + CUE)": "cd_redbook",
 }
-PCM_EXT_LABELS = {"FLAC (24-bit)", "WAV (24-bit)", "WAV (32-bit float)", "DXD (352.8k/24)", "ALAC (.m4a)", "AIFF (24-bit)"}
+PCM_EXT_LABELS = {
+    "FLAC (24-bit)",
+    "WAV (24-bit)",
+    "Audio CD",
+    "WAV (32-bit float)",
+    "DXD (352.8k/24)",
+    "ALAC (.m4a)",
+    "AIFF (24-bit)",
+    "Red Book Audio CD (16b/44.1k + CUE)",
+}
+CD_DITHER_GUI_MAP = {"TPDF": "tpdf", "Noise-Shaped TPDF": "tpdf_shaped", "None": "none"}
+CD_GAIN_GUI_MAP = {
+    "+0 dB": 0.0,
+    "+1 dB": 1.0,
+    "+2 dB": 2.0,
+    "+3 dB": 3.0,
+    "+4 dB": 4.0,
+    "+5 dB": 5.0,
+    "+6 dB (SACD Ref)": 6.0,
+}
+CD_CLIP_GUARD_GUI_MAP = {
+    "Auto-Safe Gain (-0.1 dBTP)": "auto_safe",
+    "Limiter (-0.1 dBFS)": "limiter",
+    "Soft-Clip (-0.1 dB)": "soft_clip",
+    "Off": "off",
+}
 PCM_LIMITER_MAP = {
     "Off": "off",
     "-0.1 dBFS Limiter": "limiter",

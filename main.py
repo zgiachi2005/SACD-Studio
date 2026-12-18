@@ -92,7 +92,7 @@ def _run_extract(argv):
     parser.add_argument("-o", "--output", required=True, help="Output directory")
     parser.add_argument(
         "-f", "--format",
-        choices=["dsf", "dff", "wv", "flac", "wav", "wav32f", "dxd", "alac", "aiff"],
+        choices=["dsf", "dff", "wv", "flac", "wav", "wav32f", "dxd", "alac", "aiff", "cd_redbook"],
         default="dsf",
         help="Output format",
     )
@@ -101,6 +101,7 @@ def _run_extract(argv):
     parser.add_argument("--gain", type=float, choices=[0, 3, 6], default=0, help="PCM gain boost in dB (+0/+3/+6)")
     parser.add_argument("--lpf", type=int, choices=[0, 24000, 30000, 40000], default=0, help="Ultrasonic LPF cutoff in Hz")
     parser.add_argument("--limiter", choices=["off", "limiter", "soft_clip", "auto_safe"], default="off", help="True-peak clip protection")
+    parser.add_argument("--cd-dither", choices=["tpdf", "tpdf_shaped", "none"], default="tpdf", help="16-bit dither for cd_redbook export")
     parser.add_argument("--downmix", choices=["off", "bs775"], default="off", help="ITU-R BS.775 5.1/5.0/4.0 -> 2.0 downmix")
     parser.add_argument("--dc-block", action="store_true", help="Apply 4 Hz high-pass DC offset blocker")
     parser.add_argument("--phase-invert", action="store_true", help="Invert waveform polarity by 180 degrees")
@@ -128,7 +129,7 @@ def _run_extract(argv):
     elif args.area == "mch":
         area = next((a for a in disc.areas if a.is_multichannel), area)
 
-    pcm_rate = 352800 if args.format == "dxd" else args.rate
+    pcm_rate = 352800 if args.format == "dxd" else (44100 if args.format == "cd_redbook" else args.rate)
     print(f"Extracting {area.name} ({'DST' if area.is_dst else 'Plain DSD'}, {len(area.tracks)} track(s)) -> .{args.format}")
     extract_sacd_tracks(
         disc=disc,
@@ -154,6 +155,7 @@ def _run_extract(argv):
         target_lufs=args.target_lufs,
         lufs_mode=args.lufs_mode,
         deemphasis=args.deemphasis,
+        cd_dither=args.cd_dither,
     )
     print("Done.")
 
@@ -550,6 +552,52 @@ def _run_build(argv):
     print("Done.")
 
 
+def _run_cd_export(argv):
+    from sacd_studio.core.cd_exporter import export_files_to_redbook_cd
+
+    parser = argparse.ArgumentParser(
+        prog="main.py cd-export",
+        description="Convert an SACD ISO, DSF/DFF/WV, or PCM files to Red Book Audio CD (16-bit / 44.1 kHz WAV + CUE).",
+    )
+    parser.add_argument("inputs", nargs="+", help="Input SACD .iso or audio files")
+    parser.add_argument("-o", "--output", required=True, help="Output directory for Red Book WAV + CUE")
+    parser.add_argument("--gain", type=float, default=6.0, help="SACD-to-CD gain boost in dB (default: +6.0)")
+    parser.add_argument("--dither", choices=["tpdf", "tpdf_shaped", "none"], default="tpdf", help="16-bit dither mode")
+    parser.add_argument("--clip-guard", choices=["auto_safe", "limiter", "soft_clip", "off"], default="auto_safe", help="True Peak clip guard mode")
+    parser.add_argument("--no-cue", dest="cue", action="store_false", default=True, help="Skip writing .cue sheet")
+    args = parser.parse_args(argv)
+
+    res = export_files_to_redbook_cd(
+        paths=args.inputs,
+        output_dir=args.output,
+        gain_db=args.gain,
+        dither_mode=args.dither,
+        clip_guard=args.clip_guard,
+        generate_cue=args.cue,
+        progress_cb=lambda i, tot, msg: print(f"  [{i}/{tot}] {msg}"),
+    )
+    print(
+        f"Done: {len(res['wav_files'])} Red Book WAV track(s) "
+        f"(gain {res['effective_gain_db']:+.2f} dB, album peak {res['album_true_peak_dbfs']:+.2f} dBTP, "
+        f"{res['total_sectors']} CD sectors)"
+    )
+    if res.get("cue_path"):
+        print(f"CUE : {res['cue_path']}")
+
+
+def _run_burn_drives(_argv):
+    from sacd_studio.services.disc_burner import check_burn_tools, list_optical_drives
+
+    tools = check_burn_tools()
+    print(f"Optical Burning Backend ({tools.get('os')}): {tools.get('summary')}")
+    drives = list_optical_drives()
+    if not drives:
+        print("No optical drives detected.")
+        return
+    for d in drives:
+        print(f"  - {d.display_label}")
+
+
 def main():
     if len(sys.argv) <= 1:
         from sacd_studio.ui.main_window import launch_gui
@@ -570,6 +618,10 @@ def main():
         _run_clean2048(sys.argv[2:])
     elif cmd == "transcode":
         _run_transcode(sys.argv[2:])
+    elif cmd == "cd-export":
+        _run_cd_export(sys.argv[2:])
+    elif cmd == "burn-drives":
+        _run_burn_drives(sys.argv[2:])
     elif cmd == "analyze":
         _run_analyze(sys.argv[2:])
     elif cmd == "lookup":

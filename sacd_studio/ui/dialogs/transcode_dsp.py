@@ -12,6 +12,9 @@ from sacd_studio.ui.theme import (
     BORDER,
     BTN_SEC,
     BTN_SEC_HOVER,
+    CD_CLIP_GUARD_GUI_MAP,
+    CD_DITHER_GUI_MAP,
+    CD_GAIN_GUI_MAP,
     CH_MAP_GUI_MAP,
     DEEMPH_MODE_GUI_MAP,
     DSD_PRESET_GUI_MAP,
@@ -25,7 +28,11 @@ from sacd_studio.ui.theme import (
     TEXT_MUTED,
 )
 
-TC_FMT_GUI_MAP = {"DSF (.dsf)": "dsf", "WavPack (.wv)": "wv"}
+TC_FMT_GUI_MAP = {
+    "DSF (.dsf)": "dsf",
+    "WavPack (.wv)": "wv",
+    "Red Book Audio CD (16-bit / 44.1 kHz + CUE)": "cd_redbook",
+}
 TC_GAIN_GUI_MAP = {
     "0 dB": 0.0,
     "-1 dB": -1.0,
@@ -204,6 +211,38 @@ class TranscodeDspDialog(ctk.CTkToplevel):
             fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
         ).pack(side="left")
 
+        # --- Category 4: Red Book Audio CD (16-bit / 44.1 kHz) ---
+        cat_cd = self._make_category(scroll, 3, "4. Red Book Audio CD (16-bit / 44.1 kHz)")
+        r_cd_g = self._make_row(
+            cat_cd, 0, "CD Gain Boost:",
+            "SACD masters sit 6 dB quieter than standard 0 dBFS CD PCM. Choose +0 dB to +6 dB when exporting Red Book Audio CD WAVs.",
+        )
+        ctk.CTkOptionMenu(
+            r_cd_g, values=list(CD_GAIN_GUI_MAP.keys()), variable=app_ref.var_tc_cd_gain,
+            width=180, height=28, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left")
+
+        r_cd_d = self._make_row(
+            cat_cd, 1, "CD Dither:",
+            "Red Book 16-bit quantization dither:\n• TPDF: Flat triangular dither (zero harmonic distortion).\n• Noise-Shaped TPDF: Pushes quantization noise above 15 kHz.\n• None: Direct truncation/rounding.",
+        )
+        ctk.CTkOptionMenu(
+            r_cd_d, values=list(CD_DITHER_GUI_MAP.keys()), variable=app_ref.var_tc_cd_dither,
+            width=180, height=28, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left")
+
+        r_cd_cg = self._make_row(
+            cat_cd, 2, "CD Clip Guard:",
+            "True Peak clip protection during Red Book CD export:\n• Auto-Safe Gain (-0.1 dBTP): Uniform album scaling preserving dynamics.\n• Limiter / Soft-Clip: Prevents inter-sample clipping above -0.1 dBFS.",
+        )
+        ctk.CTkOptionMenu(
+            r_cd_cg, values=list(CD_CLIP_GUARD_GUI_MAP.keys()), variable=app_ref.var_tc_cd_clip_guard,
+            width=210, height=28, corner_radius=6,
+            fg_color=BTN_SEC, button_color=BTN_SEC_HOVER, button_hover_color=ACCENT,
+        ).pack(side="left")
+
         # Bottom bar
         foot = ctk.CTkFrame(root, fg_color="transparent")
         foot.grid(row=2, column=0, sticky="ew", pady=(10, 0))
@@ -261,6 +300,9 @@ class TranscodeDspDialog(ctk.CTkToplevel):
         self.app_ref.var_tc_ch_map.set("Default Layout")
         self.app_ref.var_tc_hdcd.set("Off")
         self.app_ref.var_tc_deemph.set("Off")
+        self.app_ref.var_tc_cd_gain.set("+6 dB (SACD Ref)")
+        self.app_ref.var_tc_cd_dither.set("TPDF")
+        self.app_ref.var_tc_cd_clip_guard.set("Auto-Safe Gain (-0.1 dBTP)")
 
     def _on_close(self):
         try:

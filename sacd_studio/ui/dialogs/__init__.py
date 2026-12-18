@@ -1,7 +1,9 @@
 """Modal dialog windows for SACD Studio."""
 
 from sacd_studio.ui.dialogs.authoring_dsp import AuthoringDspDialog, attach_tooltip
+from sacd_studio.ui.dialogs.authoring_settings import AuthoringSettingsDialog
 from sacd_studio.ui.dialogs.batch_options import BatchOptionsDialog
+from sacd_studio.ui.dialogs.burn_dialog import BurnDiscDialog
 from sacd_studio.ui.dialogs.extract_dsp import ExtractDspDialog
 from sacd_studio.ui.dialogs.iso_metadata import EditIsoMetadataDialog
 from sacd_studio.ui.dialogs.iso_picker import PickIsoTracksDialog
@@ -14,7 +16,9 @@ from sacd_studio.ui.widgets.spectrum_dialog import SpectrumAnalyzerDialog
 
 __all__ = [
     "AuthoringDspDialog",
+    "AuthoringSettingsDialog",
     "BatchOptionsDialog",
+    "BurnDiscDialog",
     "ExtractDspDialog",
     "TranscodeDspDialog",
     "attach_tooltip",

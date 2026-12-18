@@ -8,7 +8,7 @@ import os
 import struct
 import subprocess
 import tempfile
-from typing import List
+from typing import Iterator, List
 
 from sacd_studio.core.dsd_reader import DsdTrack
 from sacd_studio.services.tools_manager import find_tool_binary
@@ -66,9 +66,9 @@ def _write_temp_dsf(track: DsdTrack, path: str) -> None:
         f.write(dsd_chunk + fmt_chunk + data_hdr + payload)
 
 
-def _extract_dst_frames_from_dff(path: str) -> List[bytes]:
-    """Parse a DST-compressed DSDIFF (.dff) and return all raw DSTF frame payloads."""
-    frames: List[bytes] = []
+def iter_dst_frames_from_dff(path: str) -> Iterator[bytes]:
+    """Stream raw DSTF frame payloads from a DST-compressed DSDIFF (.dff) file."""
+    yielded = 0
     with open(path, "rb") as f:
         if f.read(4) != b"FRM8":
             raise ValueError("Invalid DST DFF output from cladst (missing FRM8).")
@@ -91,35 +91,48 @@ def _extract_dst_frames_from_dff(path: str) -> List[bytes]:
                     sub_id = sub[:4]
                     sub_size = struct.unpack(">Q", sub[4:12])[0]
                     if sub_id == b"DSTF":
-                        frames.append(f.read(sub_size))
+                        payload = f.read(sub_size)
                         if sub_size % 2 == 1:
                             f.read(1)
+                        yielded += 1
+                        yield payload
                     else:
                         f.seek(sub_size + (sub_size % 2), os.SEEK_CUR)
                 break
             else:
                 f.seek(ck_size + (ck_size % 2), os.SEEK_CUR)
 
-    if not frames:
+    if yielded == 0:
         raise ValueError("No DSTF frames found in cladst output.")
-    return frames
+
+
+def _extract_dst_frames_from_dff(path: str) -> List[bytes]:
+    """Parse a DST-compressed DSDIFF (.dff) and return all raw DSTF frame payloads."""
+    return list(iter_dst_frames_from_dff(path))
+
+
+def encode_dsf_file_to_dst_dff(in_dsf: str, out_dff: str, title: str = "") -> str:
+    """Encode an existing DSF file on disk to a DST-compressed DSDIFF (.dff) file via cladst."""
+    cladst = _find_cladst()
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(
+        [cladst, "-f", in_dsf, out_dff],
+        capture_output=True,
+        text=True,
+        creationflags=creation_flags,
+    )
+    if res.returncode != 0 or not os.path.isfile(out_dff):
+        err = (res.stderr or res.stdout or "").strip()
+        label = title or os.path.basename(in_dsf)
+        raise RuntimeError(f"DST encoding failed for '{label}': {err}")
+    return out_dff
 
 
 def encode_track_to_dst(track: DsdTrack) -> List[bytes]:
     """Encode a DsdTrack into a list of raw DST frames using cladst.exe."""
-    cladst = _find_cladst()
     with tempfile.TemporaryDirectory(prefix="sacd_dst_") as tmpdir:
         in_dsf = os.path.join(tmpdir, "input.dsf")
         out_dff = os.path.join(tmpdir, "output.dff")
         _write_temp_dsf(track, in_dsf)
-        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        res = subprocess.run(
-            [cladst, "-f", in_dsf, out_dff],
-            capture_output=True,
-            text=True,
-            creationflags=creation_flags,
-        )
-        if res.returncode != 0 or not os.path.isfile(out_dff):
-            err = (res.stderr or res.stdout or "").strip()
-            raise RuntimeError(f"DST encoding failed for '{track.title}': {err}")
-        return _extract_dst_frames_from_dff(out_dff)
+        encode_dsf_file_to_dst_dff(in_dsf, out_dff, title=track.title)
+        return list(iter_dst_frames_from_dff(out_dff))
