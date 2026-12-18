@@ -469,3 +469,69 @@ def test_4_dsd_to_cd_anti_aliasing_dither_and_redbook_export():
         # Sanity check direct helper decimate_dsd_bytes_to_pcm44k
         pcm44 = decimate_dsd_bytes_to_pcm44k(st_trks[0].channel_data, sample_rate=2822400)
         assert pcm44.ndim == 2 and pcm44.shape[1] == 2 and pcm44.shape[0] > 5000
+
+
+def test_5_chunked_dst_encoding_bounded_ram_and_alignment():
+    """Verify DST chunked encoding slices DSF on exact LCM(4096, 4704) boundaries with bounded temp files."""
+    from unittest.mock import patch
+    from sacd_studio.core import dst_encoder
+
+    # 2 quanta + half quantum = 2 * 602,112 + 301,056 bytes/ch -> 3 chunks with chunk_quanta=1
+    q_bytes = dst_encoder._DSF_QUANTUM_BYTES_PER_CH
+    total_per_ch = q_bytes * 2 + (q_bytes // 2)
+    ch0 = bytes([0xAA]) * total_per_ch
+    ch1 = bytes([0x55]) * total_per_ch
+
+    seen_calls = []
+
+    def _fake_encode(in_dsf: str, out_dff: str, title: str = "") -> str:
+        ch, _ct, sr, sc, bs, _off, payload_b = dst_encoder._read_dsf_header(in_dsf)
+        seen_calls.append((ch, sr, sc, bs, payload_b))
+        with open(out_dff, "wb") as f:
+            f.write(b"FAKE")
+        return out_dff
+
+    def _fake_iter(path: str):
+        yield b"\x01\x02"
+
+    prog_vals = []
+    with tempfile.TemporaryDirectory(prefix="sacd_v152_dst_") as tmp:
+        big_dsf = os.path.join(tmp, "big.dsf")
+        with StreamingDsfWriter(big_dsf, 2, 2822400) as dw:
+            dw.write_planar([ch0, ch1])
+
+        with patch.object(dst_encoder, "encode_dsf_file_to_dst_dff", side_effect=_fake_encode), \
+             patch.object(dst_encoder, "iter_dst_frames_from_dff", side_effect=_fake_iter):
+            frames = list(
+                dst_encoder.iter_dst_frames_from_dsf_chunked(
+                    big_dsf,
+                    title="Long Track",
+                    chunk_quanta=1,
+                    progress_cb=prog_vals.append,
+                )
+            )
+
+        assert len(frames) == 3
+        assert len(seen_calls) == 3
+        # Non-final chunks are exact multiples of LCM(4096, 4704) = 602,112 B/ch
+        assert seen_calls[0] == (2, 2822400, q_bytes * 8, 4096, q_bytes * 2)
+        assert seen_calls[1] == (2, 2822400, q_bytes * 8, 4096, q_bytes * 2)
+        assert seen_calls[2][0] == 2 and seen_calls[2][3] == 4096
+        assert prog_vals[-1] == 1.0 and all(a <= b for a, b in zip(prog_vals, prog_vals[1:]))
+
+        # Also verify encode_planar_chunk_to_dst_frames cleans up temp files
+        work_sub = os.path.join(tmp, "work")
+        os.makedirs(work_sub, exist_ok=True)
+        with patch.object(dst_encoder, "encode_dsf_file_to_dst_dff", side_effect=_fake_encode), \
+             patch.object(dst_encoder, "iter_dst_frames_from_dff", side_effect=_fake_iter):
+            c_frames = list(
+                dst_encoder.encode_planar_chunk_to_dst_frames(
+                    [b"\x69" * 4704, b"\x69" * 4704],
+                    sample_rate=2822400,
+                    title="Tail",
+                    tmp_dir=work_sub,
+                )
+            )
+        assert c_frames == [b"\x01\x02"]
+        assert os.listdir(work_sub) == []
+
