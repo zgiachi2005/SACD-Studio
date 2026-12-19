@@ -414,15 +414,63 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
         )
 
 
+def _iter_sector_payloads(
+    f,
+    sec_sz: int,
+    data_off: int,
+    start_lsn: int,
+    count: int,
+    batch_sectors: int = 512,
+) -> Iterator[bytes]:
+    """Yield 2048-byte sector payloads in large sequential batches (handles 2048B & 2064B ISOs)."""
+    if count <= 0:
+        return
+    f.seek(start_lsn * sec_sz)
+    remaining = count
+    step = max(1, int(batch_sectors))
+    if sec_sz == 2048 and data_off == 0:
+        while remaining > 0:
+            n = min(step, remaining)
+            buf = f.read(n * 2048)
+            if not buf:
+                break
+            got = len(buf) // 2048
+            if got == 0:
+                break
+            mv = memoryview(buf)
+            for i in range(got):
+                yield mv[i * 2048 : (i + 1) * 2048].tobytes()
+            remaining -= got
+            if got < n:
+                break
+        return
+
+    end_off = data_off + 2048
+    while remaining > 0:
+        n = min(step, remaining)
+        buf = f.read(n * sec_sz)
+        if not buf:
+            break
+        got = len(buf) // sec_sz
+        if got == 0:
+            break
+        mv = memoryview(buf)
+        for i in range(got):
+            base = i * sec_sz
+            yield mv[base + data_off : base + end_off].tobytes()
+        remaining -= got
+        if got < n:
+            break
+
+
 def _iter_raw_frames(disc: SacdDiscInfo, start_lsn: int, length_lsn: int) -> Iterator[Tuple[bytes, bool]]:
-    """Stream reassembled audio frames for one track with O(1) RAM. Yields (frame_bytes, is_dst)."""
+    """Stream reassembled audio frames for one track with O(1) RAM using batched sector reads."""
     cur = bytearray()
     started = False
     is_dst = False
 
     with open(disc.iso_path, "rb") as f:
-        for i in range(length_lsn):
-            sec = _read_sectors(f, disc.sector_size, disc.data_offset, start_lsn + i, 1)
+        for i, sec in enumerate(_iter_sector_payloads(f, disc.sector_size, disc.data_offset, start_lsn, length_lsn)):
             if len(sec) < 2048:
                 break
             hdr = sec[0]
@@ -435,7 +483,7 @@ def _iter_raw_frames(disc: SacdDiscInfo, start_lsn: int, length_lsn: int) -> Ite
             pos = 1
             pkts = []
             for _ in range(p_cnt):
-                w = struct.unpack(">H", sec[pos : pos + 2])[0]
+                w = struct.unpack_from(">H", sec, pos)[0]
                 pos += 2
                 pkts.append(((w >> 15) & 1, (w >> 11) & 7, w & 0x7FF))
             pos += f_cnt * (4 if dst else 3)
@@ -1766,7 +1814,9 @@ def verify_sacd_iso(
                         dst_frames_fp.append(bytes(buf))
 
                 trk_len_safe = max(1, trk.length_lsn)
-                for i in range(trk.length_lsn):
+                for i, sec in enumerate(
+                    _iter_sector_payloads(f, disc.sector_size, disc.data_offset, trk.start_lsn, trk.length_lsn)
+                ):
                     if cancel_event is not None and (i & 255) == 0 and cancel_event.is_set():
                         raise ExtractCancelledError("Verification cancelled by user.")
                     if progress_cb and i > 0 and (i & 2047) == 0:
@@ -1777,7 +1827,6 @@ def verify_sacd_iso(
                             total_tracks,
                             f"Verifying {area.name} track {trk.index}/{len(area.tracks)}: {trk.title} ({overall_pct}%)",
                         )
-                    sec = _read_sectors(f, disc.sector_size, disc.data_offset, trk.start_lsn + i, 1)
                     if len(sec) < 2048:
                         t_errors.append(f"Truncated sector at LSN {trk.start_lsn + i}.")
                         break

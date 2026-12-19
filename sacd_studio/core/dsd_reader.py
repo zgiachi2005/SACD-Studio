@@ -1632,13 +1632,12 @@ class StreamingPolyphaseUpsampler8x:
         self._buf = None
         self._started = False
 
-    def process_chunk(
+    def prepare_padded(
         self,
         sig: np.ndarray,
         is_last: bool = False,
-        workers: int = 1,
-        pool: Optional[ThreadPoolExecutor] = None,
-    ) -> np.ndarray:
+    ) -> Tuple[Optional[np.ndarray], int]:
+        """Update internal FIR tail buffer and return `(padded_array, emit_n)`."""
         arr = np.asarray(sig, dtype=np.float64).ravel()
         h = self.half_taps
 
@@ -1653,7 +1652,7 @@ class StreamingPolyphaseUpsampler8x:
                 self._buf = arr.copy()
 
         if self._buf is None or self._buf.size == 0:
-            return np.empty(0, dtype=np.float64)
+            return None, 0
 
         if is_last:
             padded = np.concatenate([self._buf, np.repeat(self._buf[-1], h)])
@@ -1662,12 +1661,24 @@ class StreamingPolyphaseUpsampler8x:
             self._started = False
         else:
             if self._buf.size <= 2 * h:
-                return np.empty(0, dtype=np.float64)
+                return None, 0
             padded = self._buf
             emit_n = padded.size - 2 * h
             self._buf = padded[emit_n:].copy()
 
         if emit_n <= 0:
+            return None, 0
+        return padded, emit_n
+
+    def process_chunk(
+        self,
+        sig: np.ndarray,
+        is_last: bool = False,
+        workers: int = 1,
+        pool: Optional[ThreadPoolExecutor] = None,
+    ) -> np.ndarray:
+        padded, emit_n = self.prepare_padded(sig, is_last=is_last)
+        if padded is None or emit_n <= 0:
             return np.empty(0, dtype=np.float64)
 
         return _run_polyphase_8x_c(
@@ -1777,7 +1788,54 @@ class StreamingDsdModulator:
                 end = min(n_frames, start + self._chunk_pcm)
                 steps.append((ch_sig[start:end], is_last and (end >= n_frames)))
 
+        use_fused = (
+            self.sdm5 is not None
+            and fir_workers <= 1
+            and (
+                (self.use_custom and hasattr(self.sdm5, "sdm_upsample8x_and_modulate_custom"))
+                or ((not self.use_custom) and _SDM_HAS_EX and hasattr(self.sdm5, "sdm_upsample8x_and_modulate"))
+            )
+        )
         for seg, seg_last in steps:
+            if use_fused:
+                padded, emit_n = upsampler.prepare_padded(seg, is_last=seg_last)
+                if padded is None or emit_n <= 0:
+                    continue
+                padded_c = np.ascontiguousarray(padded, dtype=np.float64)
+                out_arr = np.empty(emit_n, dtype=np.uint8)
+                st = self.sdm_states[c]
+                rev_ptr = upsampler._rev_mat.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                pad_ptr = padded_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+                out_ptr = out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                if self.use_custom:
+                    self.sdm5.sdm_upsample8x_and_modulate_custom(
+                        ctypes.byref(st),
+                        pad_ptr,
+                        emit_n,
+                        rev_ptr,
+                        upsampler._branch_stride,
+                        out_ptr,
+                        self._c_order,
+                        self._c_arr,
+                        self._g_arr,
+                        self._c_clamp,
+                        self.dither_mode,
+                    )
+                else:
+                    self.sdm5.sdm_upsample8x_and_modulate(
+                        ctypes.byref(st),
+                        pad_ptr,
+                        emit_n,
+                        rev_ptr,
+                        upsampler._branch_stride,
+                        out_ptr,
+                        self.order_mode,
+                        self.dither_mode,
+                    )
+                out_buf.extend(out_arr.tobytes())
+                del padded, padded_c, out_arr
+                continue
+
             up = upsampler.process_chunk(
                 seg,
                 is_last=seg_last,

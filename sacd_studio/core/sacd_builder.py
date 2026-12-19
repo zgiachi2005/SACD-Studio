@@ -7,6 +7,7 @@ Supports:
 Generates a 2,048-byte/sector SACD ISO image from .dsf, .dff, or .wv tracks.
 """
 
+import ctypes
 import gc
 import os
 import re
@@ -38,6 +39,7 @@ from sacd_studio.core.dst_encoder import (
     DST_CHUNK_BYTES_PER_CH,
     encode_dsf_file_to_dst_dff,
     encode_planar_chunk_to_dst_frames,
+    encode_planar_chunks_to_dst_frames_parallel,
     encode_track_to_dst,
     iter_dst_frames_from_dff,
     iter_dst_frames_from_dsf_chunked,
@@ -48,6 +50,7 @@ from sacd_studio.dsp.mastering import (
     deemphasis_ffmpeg_filter,
     should_apply_hdcd,
 )
+from sacd_studio.dsp.sdm_native import load_sdm_library
 from sacd_studio.services.tools_manager import find_tool_binary, get_parallel_workers
 
 SECTOR_SIZE = 2048
@@ -1519,12 +1522,25 @@ class _StreamingPlainDsdSectorWriter:
         ch = self.channels
         s = frame_offset * DSD_FRAME_BYTES_PER_CH
         e = s + DSD_FRAME_BYTES_PER_CH
-        interleaved = bytearray(DSD_FRAME_BYTES_PER_CH * ch)
+        chunks = []
         for c in range(ch):
             chunk = ch_data[c][s:e]
             if len(chunk) < DSD_FRAME_BYTES_PER_CH:
                 chunk = chunk.ljust(DSD_FRAME_BYTES_PER_CH, b"\x69")
-            interleaved[c::ch] = chunk
+            chunks.append(chunk)
+
+        dll = load_sdm_library()
+        if dll is not None and hasattr(dll, "sdm_interleave_bytes"):
+            ptrs = (ctypes.POINTER(ctypes.c_uint8) * ch)(
+                *(ctypes.cast(c_buf, ctypes.POINTER(ctypes.c_uint8)) for c_buf in chunks)
+            )
+            out_buf = (ctypes.c_uint8 * (DSD_FRAME_BYTES_PER_CH * ch))()
+            dll.sdm_interleave_bytes(ptrs, ch, DSD_FRAME_BYTES_PER_CH, out_buf)
+            return bytes(out_buf)
+
+        interleaved = bytearray(DSD_FRAME_BYTES_PER_CH * ch)
+        for c in range(ch):
+            interleaved[c::ch] = chunks[c]
         return bytes(interleaved)
 
     def _write_unit(self, ch_slice: List[bytes]) -> None:
@@ -2561,6 +2577,7 @@ def _stream_area_to_iso(
                                 in_dsf,
                                 title=trk.title,
                                 cancel_event=cancel_event,
+                                workers=eff_workers,
                             ),
                             out_channels,
                             cur_frame,

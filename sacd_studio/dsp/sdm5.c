@@ -496,8 +496,147 @@ EXPORT size_t dvd_edc_verify_buffer(const uint8_t *buf, size_t n_sectors) {
     return errors;
 }
 
+#ifdef _MSC_VER
+#define SDM_RESTRICT __restrict
+#else
+#define SDM_RESTRICT restrict
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <immintrin.h>
+#define SDM_HAVE_X86_AVX2_TARGET 1
+#else
+#define SDM_HAVE_X86_AVX2_TARGET 0
+#endif
+
+static void sdm_polyphase_upsample_8x_scalar(
+    const double *SDM_RESTRICT padded,
+    size_t emit_n,
+    const double *SDM_RESTRICT rev_branches,
+    int branch_stride,
+    double *SDM_RESTRICT out
+) {
+    const double *SDM_RESTRICT b0 = rev_branches + 0 * branch_stride;
+    const double *SDM_RESTRICT b1 = rev_branches + 1 * branch_stride;
+    const double *SDM_RESTRICT b2 = rev_branches + 2 * branch_stride;
+    const double *SDM_RESTRICT b3 = rev_branches + 3 * branch_stride;
+    const double *SDM_RESTRICT b4 = rev_branches + 4 * branch_stride;
+    const double *SDM_RESTRICT b5 = rev_branches + 5 * branch_stride;
+    const double *SDM_RESTRICT b6 = rev_branches + 6 * branch_stride;
+    const double *SDM_RESTRICT b7 = rev_branches + 7 * branch_stride;
+
+    for (size_t i = 0; i < emit_n; ++i) {
+        const double *SDM_RESTRICT xp = padded + i;
+        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        double a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        for (int j = 0; j < branch_stride; ++j) {
+            double x = xp[j];
+            a0 += x * b0[j];
+            a1 += x * b1[j];
+            a2 += x * b2[j];
+            a3 += x * b3[j];
+            a4 += x * b4[j];
+            a5 += x * b5[j];
+            a6 += x * b6[j];
+            a7 += x * b7[j];
+        }
+        double *SDM_RESTRICT dst = out + i * 8u;
+        dst[0] = a0; dst[1] = a1; dst[2] = a2; dst[3] = a3;
+        dst[4] = a4; dst[5] = a5; dst[6] = a6; dst[7] = a7;
+    }
+}
+
+#if SDM_HAVE_X86_AVX2_TARGET
+__attribute__((target("avx2,fma")))
+static void sdm_polyphase_upsample_8x_avx2(
+    const double *SDM_RESTRICT padded,
+    size_t emit_n,
+    const double *SDM_RESTRICT rev_branches,
+    int branch_stride,
+    double *SDM_RESTRICT out
+) {
+    const double *SDM_RESTRICT b0 = rev_branches + 0 * branch_stride;
+    const double *SDM_RESTRICT b1 = rev_branches + 1 * branch_stride;
+    const double *SDM_RESTRICT b2 = rev_branches + 2 * branch_stride;
+    const double *SDM_RESTRICT b3 = rev_branches + 3 * branch_stride;
+    const double *SDM_RESTRICT b4 = rev_branches + 4 * branch_stride;
+    const double *SDM_RESTRICT b5 = rev_branches + 5 * branch_stride;
+    const double *SDM_RESTRICT b6 = rev_branches + 6 * branch_stride;
+    const double *SDM_RESTRICT b7 = rev_branches + 7 * branch_stride;
+
+    size_t i = 0;
+    for (; i + 4 <= emit_n; i += 4) {
+        const double *SDM_RESTRICT xp = padded + i;
+        __m256d a0 = _mm256_setzero_pd();
+        __m256d a1 = _mm256_setzero_pd();
+        __m256d a2 = _mm256_setzero_pd();
+        __m256d a3 = _mm256_setzero_pd();
+        __m256d a4 = _mm256_setzero_pd();
+        __m256d a5 = _mm256_setzero_pd();
+        __m256d a6 = _mm256_setzero_pd();
+        __m256d a7 = _mm256_setzero_pd();
+
+        for (int j = 0; j < branch_stride; ++j) {
+            __m256d vx = _mm256_loadu_pd(xp + j);
+            a0 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b0[j]), a0);
+            a1 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b1[j]), a1);
+            a2 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b2[j]), a2);
+            a3 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b3[j]), a3);
+            a4 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b4[j]), a4);
+            a5 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b5[j]), a5);
+            a6 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b6[j]), a6);
+            a7 = _mm256_fmadd_pd(vx, _mm256_set1_pd(b7[j]), a7);
+        }
+
+        double tmp[8][4];
+        _mm256_storeu_pd(tmp[0], a0);
+        _mm256_storeu_pd(tmp[1], a1);
+        _mm256_storeu_pd(tmp[2], a2);
+        _mm256_storeu_pd(tmp[3], a3);
+        _mm256_storeu_pd(tmp[4], a4);
+        _mm256_storeu_pd(tmp[5], a5);
+        _mm256_storeu_pd(tmp[6], a6);
+        _mm256_storeu_pd(tmp[7], a7);
+
+        double *SDM_RESTRICT dst = out + i * 8u;
+        for (int k = 0; k < 4; ++k) {
+            double *SDM_RESTRICT row = dst + k * 8;
+            row[0] = tmp[0][k]; row[1] = tmp[1][k]; row[2] = tmp[2][k]; row[3] = tmp[3][k];
+            row[4] = tmp[4][k]; row[5] = tmp[5][k]; row[6] = tmp[6][k]; row[7] = tmp[7][k];
+        }
+    }
+    if (i < emit_n) {
+        sdm_polyphase_upsample_8x_scalar(padded + i, emit_n - i, rev_branches, branch_stride, out + i * 8u);
+    }
+}
+
+static int sdm_cpu_has_avx2_fma(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    }
+    return cached;
+}
+#endif
+
+static void sdm_polyphase_upsample_8x_dispatch(
+    const double *SDM_RESTRICT padded,
+    size_t emit_n,
+    const double *SDM_RESTRICT rev_branches,
+    int branch_stride,
+    double *SDM_RESTRICT out
+) {
+#if SDM_HAVE_X86_AVX2_TARGET
+    if (sdm_cpu_has_avx2_fma()) {
+        sdm_polyphase_upsample_8x_avx2(padded, emit_n, rev_branches, branch_stride, out);
+        return;
+    }
+#endif
+    sdm_polyphase_upsample_8x_scalar(padded, emit_n, rev_branches, branch_stride, out);
+}
+
 /*
- * 8x Polyphase FIR Upsampler (352.8 kHz -> 2.8224 MHz).
+ * 8x Polyphase FIR Upsampler (352.8 kHz -> 2.8224 MHz) with runtime AVX2/FMA dispatch.
  * `padded` has length `emit_n + branch_stride - 1`.
  * `rev_branches` is an 8 x branch_stride row-major array of reversed, unity-normalized taps.
  * Outputs `emit_n * 8` interleaved float64 samples into `out`.
@@ -513,40 +652,156 @@ EXPORT void sdm_polyphase_upsample_8x(
         return;
     }
     sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
-    const double *b0 = rev_branches + 0 * branch_stride;
-    const double *b1 = rev_branches + 1 * branch_stride;
-    const double *b2 = rev_branches + 2 * branch_stride;
-    const double *b3 = rev_branches + 3 * branch_stride;
-    const double *b4 = rev_branches + 4 * branch_stride;
-    const double *b5 = rev_branches + 5 * branch_stride;
-    const double *b6 = rev_branches + 6 * branch_stride;
-    const double *b7 = rev_branches + 7 * branch_stride;
+    sdm_polyphase_upsample_8x_dispatch(padded, emit_n, rev_branches, branch_stride, out);
+    sdm_restore_fp_mode(fp_saved);
+}
 
-    for (size_t i = 0; i < emit_n; ++i) {
-        const double *xp = padded + i;
-        double a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        double a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
-        for (int j = 0; j < branch_stride; ++j) {
-            double x = xp[j];
-            a0 += x * b0[j];
-            a1 += x * b1[j];
-            a2 += x * b2[j];
-            a3 += x * b3[j];
-            a4 += x * b4[j];
-            a5 += x * b5[j];
-            a6 += x * b6[j];
-            a7 += x * b7[j];
-        }
-        double *dst = out + i * 8u;
-        dst[0] = a0;
-        dst[1] = a1;
-        dst[2] = a2;
-        dst[3] = a3;
-        dst[4] = a4;
-        dst[5] = a5;
-        dst[6] = a6;
-        dst[7] = a7;
+/*
+ * Fused 8x Polyphase FIR Upsampler + CRFB Sigma-Delta Modulator (zero large intermediate buffer).
+ * Processes cache-resident 256-sample blocks (16 KB in L1 cache) straight into MSB-first DSD bytes.
+ */
+EXPORT void sdm_upsample8x_and_modulate(
+    sdm_state_t *st,
+    const double *padded,
+    size_t emit_n,
+    const double *rev_branches,
+    int branch_stride,
+    uint8_t *out,
+    int order_mode,
+    int dither_mode
+) {
+    if (!st || !padded || !rev_branches || !out || emit_n == 0 || branch_stride <= 0) {
+        return;
+    }
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
+    double blk[256 * 8];
+    for (size_t off = 0; off < emit_n; off += 256u) {
+        size_t n = emit_n - off;
+        if (n > 256u) n = 256u;
+        sdm_polyphase_upsample_8x_dispatch(padded + off, n, rev_branches, branch_stride, blk);
+        sdm_modulate_ex(st, blk, out + off, n * 8u, order_mode, dither_mode);
     }
     sdm_restore_fp_mode(fp_saved);
 }
+
+/*
+ * Fused 8x Polyphase FIR Upsampler + Custom CRFB Sigma-Delta Modulator.
+ */
+EXPORT void sdm_upsample8x_and_modulate_custom(
+    sdm_state_t *st,
+    const double *padded,
+    size_t emit_n,
+    const double *rev_branches,
+    int branch_stride,
+    uint8_t *out,
+    int order,
+    const double *c_coef,
+    const double *g_coef,
+    double clamp_lim,
+    int dither_mode
+) {
+    if (!st || !padded || !rev_branches || !out || emit_n == 0 || branch_stride <= 0) {
+        return;
+    }
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
+    double blk[256 * 8];
+    for (size_t off = 0; off < emit_n; off += 256u) {
+        size_t n = emit_n - off;
+        if (n > 256u) n = 256u;
+        sdm_polyphase_upsample_8x_dispatch(padded + off, n, rev_branches, branch_stride, blk);
+        sdm_modulate_custom(st, blk, out + off, n * 8u, order, c_coef, g_coef, clamp_lim, dither_mode);
+    }
+    sdm_restore_fp_mode(fp_saved);
+}
+
+/*
+ * Native planar-to-interleaved DSD frame byte interleaver.
+ * `ch_ptrs` is an array of `channels` pointers, each with `n_bytes` bytes.
+ * Writes `channels * n_bytes` interleaved bytes into `out`.
+ */
+EXPORT void sdm_interleave_bytes(
+    const uint8_t *const *ch_ptrs,
+    int channels,
+    size_t n_bytes,
+    uint8_t *out
+) {
+    if (!ch_ptrs || !out || channels <= 0 || n_bytes == 0) {
+        return;
+    }
+    if (channels == 2) {
+        const uint8_t *SDM_RESTRICT c0 = ch_ptrs[0];
+        const uint8_t *SDM_RESTRICT c1 = ch_ptrs[1];
+        uint8_t *SDM_RESTRICT d = out;
+        for (size_t i = 0; i < n_bytes; ++i) {
+            d[i * 2u] = c0[i];
+            d[i * 2u + 1u] = c1[i];
+        }
+        return;
+    }
+    if (channels == 6) {
+        const uint8_t *SDM_RESTRICT c0 = ch_ptrs[0];
+        const uint8_t *SDM_RESTRICT c1 = ch_ptrs[1];
+        const uint8_t *SDM_RESTRICT c2 = ch_ptrs[2];
+        const uint8_t *SDM_RESTRICT c3 = ch_ptrs[3];
+        const uint8_t *SDM_RESTRICT c4 = ch_ptrs[4];
+        const uint8_t *SDM_RESTRICT c5 = ch_ptrs[5];
+        uint8_t *SDM_RESTRICT d = out;
+        for (size_t i = 0; i < n_bytes; ++i) {
+            size_t o = i * 6u;
+            d[o] = c0[i]; d[o + 1u] = c1[i]; d[o + 2u] = c2[i];
+            d[o + 3u] = c3[i]; d[o + 4u] = c4[i]; d[o + 5u] = c5[i];
+        }
+        return;
+    }
+    for (size_t i = 0; i < n_bytes; ++i) {
+        size_t o = i * (size_t)channels;
+        for (int c = 0; c < channels; ++c) {
+            out[o + (size_t)c] = ch_ptrs[c][i];
+        }
+    }
+}
+
+/*
+ * Native interleaved-to-planar DSD byte de-interleaver.
+ */
+EXPORT void sdm_deinterleave_bytes(
+    const uint8_t *src,
+    int channels,
+    size_t n_bytes_per_ch,
+    uint8_t *const *ch_outs
+) {
+    if (!src || !ch_outs || channels <= 0 || n_bytes_per_ch == 0) {
+        return;
+    }
+    if (channels == 2) {
+        uint8_t *SDM_RESTRICT c0 = ch_outs[0];
+        uint8_t *SDM_RESTRICT c1 = ch_outs[1];
+        for (size_t i = 0; i < n_bytes_per_ch; ++i) {
+            c0[i] = src[i * 2u];
+            c1[i] = src[i * 2u + 1u];
+        }
+        return;
+    }
+    if (channels == 6) {
+        uint8_t *SDM_RESTRICT c0 = ch_outs[0];
+        uint8_t *SDM_RESTRICT c1 = ch_outs[1];
+        uint8_t *SDM_RESTRICT c2 = ch_outs[2];
+        uint8_t *SDM_RESTRICT c3 = ch_outs[3];
+        uint8_t *SDM_RESTRICT c4 = ch_outs[4];
+        uint8_t *SDM_RESTRICT c5 = ch_outs[5];
+        for (size_t i = 0; i < n_bytes_per_ch; ++i) {
+            size_t o = i * 6u;
+            c0[i] = src[o]; c1[i] = src[o + 1u]; c2[i] = src[o + 2u];
+            c3[i] = src[o + 3u]; c4[i] = src[o + 4u]; c5[i] = src[o + 5u];
+        }
+        return;
+    }
+    for (size_t i = 0; i < n_bytes_per_ch; ++i) {
+        size_t o = i * (size_t)channels;
+        for (int c = 0; c < channels; ++c) {
+            ch_outs[c][i] = src[o + (size_t)c];
+        }
+    }
+}
+
 

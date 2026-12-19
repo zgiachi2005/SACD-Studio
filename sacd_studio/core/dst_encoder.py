@@ -8,6 +8,7 @@ import os
 import struct
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Iterator, List
 
 from sacd_studio.core.dsd_reader import DsdTrack
@@ -69,6 +70,41 @@ def _write_temp_dsf(track: DsdTrack, path: str) -> None:
 def iter_dst_frames_from_dff(path: str) -> Iterator[bytes]:
     """Stream raw DSTF frame payloads from a DST-compressed DSDIFF (.dff) file."""
     yielded = 0
+    file_sz = os.path.getsize(path)
+    if file_sz <= 32 * 1024 * 1024:
+        with open(path, "rb") as f:
+            data = f.read()
+        if len(data) < 16 or data[:4] != b"FRM8":
+            raise ValueError("Invalid DST DFF output from cladst (missing FRM8).")
+        if data[12:16] != b"DSD ":
+            raise ValueError("Invalid DST DFF output from cladst (missing DSD ).")
+        pos = 16
+        total = len(data)
+        while pos + 12 <= total:
+            ck_id = data[pos : pos + 4]
+            ck_size = struct.unpack_from(">Q", data, pos + 4)[0]
+            pos += 12
+            if ck_id == b"DST ":
+                dst_end = min(total, pos + ck_size)
+                while pos + 12 <= dst_end:
+                    sub_id = data[pos : pos + 4]
+                    sub_size = struct.unpack_from(">Q", data, pos + 4)[0]
+                    pos += 12
+                    if sub_id == b"DSTF":
+                        end_p = pos + sub_size
+                        if end_p > total:
+                            break
+                        yielded += 1
+                        yield data[pos:end_p]
+                        pos = end_p + (sub_size & 1)
+                    else:
+                        pos += sub_size + (sub_size & 1)
+                break
+            pos += ck_size + (ck_size & 1)
+        if yielded == 0:
+            raise ValueError("No DSTF frames found in cladst output.")
+        return
+
     with open(path, "rb") as f:
         if f.read(4) != b"FRM8":
             raise ValueError("Invalid DST DFF output from cladst (missing FRM8).")
@@ -226,11 +262,13 @@ def iter_dst_frames_from_dsf_chunked(
     chunk_quanta: int = DST_CHUNK_QUANTA,
     progress_cb=None,
     cancel_event=None,
+    workers: int = 1,
 ) -> Iterator[bytes]:
     """
     Encode a DSF file to DSTF frame payloads with strictly bounded RAM & temp disk usage.
     Slices the raw DSF data stream on exact LCM(4096, 4704) = 602,112 B/ch boundaries
-    so cladst only processes ~20.48 s (~13.8 MiB stereo) at a time with bit-exact frame continuity.
+    so cladst only processes ~13.65 s (~9.2 MiB stereo) per chunk with bit-exact frame continuity.
+    When `workers > 1`, encodes up to `min(workers, 8)` small chunks concurrently in a bounded window.
     """
     channels, ch_type, sample_rate, sample_count, block_size, data_offset, data_payload_bytes = _read_dsf_header(in_dsf)
     quanta = max(1, int(chunk_quanta))
@@ -250,50 +288,227 @@ def iter_dst_frames_from_dsf_chunked(
     chunk_payload_bytes = chunk_bytes_per_ch * channels
     total_sample_bits = sample_count
     bits_per_chunk = chunk_bytes_per_ch * 8
+    max_win = max(1, min(8, int(workers) if workers else 1))
+
+    def _encode_one_chunk(sub_dsf: str, sub_dff: str) -> str:
+        encode_dsf_file_to_dst_dff(sub_dsf, sub_dff, title=title)
+        try:
+            os.remove(sub_dsf)
+        except OSError:
+            pass
+        return sub_dff
+
+    def _drain_dff(sub_dff: str) -> Iterator[bytes]:
+        try:
+            yield from iter_dst_frames_from_dff(sub_dff)
+        finally:
+            if os.path.exists(sub_dff):
+                try:
+                    os.remove(sub_dff)
+                except OSError:
+                    pass
+
     remaining_payload = data_payload_bytes
     remaining_bits = total_sample_bits
     done_payload = 0
+    seq = 0
 
     with tempfile.TemporaryDirectory(prefix="sacd_dstk_") as td, open(in_dsf, "rb") as src_f:
         src_f.seek(data_offset)
-        while remaining_payload > 0:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("DST encoding cancelled by user.")
-            take_payload = min(chunk_payload_bytes, remaining_payload)
-            is_last = (take_payload == remaining_payload)
-            take_bits = remaining_bits if is_last else min(bits_per_chunk, remaining_bits)
-
-            sub_dsf = os.path.join(td, "sub.dsf")
-            sub_dff = os.path.join(td, "sub.dff")
-            try:
-                with open(sub_dsf, "wb") as out_s:
-                    _write_dsf_header(out_s, channels, ch_type, sample_rate, take_bits, take_payload)
-                    left = take_payload
-                    while left > 0:
-                        buf = src_f.read(min(4 * 1024 * 1024, left))
-                        if not buf:
-                            break
-                        out_s.write(buf)
-                        left -= len(buf)
-                encode_dsf_file_to_dst_dff(sub_dsf, sub_dff, title=title)
+        if max_win <= 1:
+            while remaining_payload > 0:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("DST encoding cancelled by user.")
+                take_payload = min(chunk_payload_bytes, remaining_payload)
+                is_last = (take_payload == remaining_payload)
+                take_bits = remaining_bits if is_last else min(bits_per_chunk, remaining_bits)
+                sub_dsf = os.path.join(td, f"sub_{seq}.dsf")
+                sub_dff = os.path.join(td, f"sub_{seq}.dff")
+                seq += 1
                 try:
-                    os.remove(sub_dsf)
+                    with open(sub_dsf, "wb") as out_s:
+                        _write_dsf_header(out_s, channels, ch_type, sample_rate, take_bits, take_payload)
+                        left = take_payload
+                        while left > 0:
+                            buf = src_f.read(min(4 * 1024 * 1024, left))
+                            if not buf:
+                                break
+                            out_s.write(buf)
+                            left -= len(buf)
+                    _encode_one_chunk(sub_dsf, sub_dff)
+                    yield from _drain_dff(sub_dff)
+                finally:
+                    for p in (sub_dsf, sub_dff):
+                        if os.path.exists(p):
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+                remaining_payload -= take_payload
+                remaining_bits = max(0, remaining_bits - take_bits)
+                done_payload += take_payload
+                if progress_cb and data_payload_bytes > 0:
+                    progress_cb(min(1.0, done_payload / data_payload_bytes))
+            return
+
+        # Bounded sliding window of parallel cladst subprocesses on small chunks
+        in_flight: List[tuple] = []
+        with ThreadPoolExecutor(max_workers=max_win) as pool:
+            try:
+                while remaining_payload > 0:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("DST encoding cancelled by user.")
+                    take_payload = min(chunk_payload_bytes, remaining_payload)
+                    is_last = (take_payload == remaining_payload)
+                    take_bits = remaining_bits if is_last else min(bits_per_chunk, remaining_bits)
+                    sub_dsf = os.path.join(td, f"sub_{seq}.dsf")
+                    sub_dff = os.path.join(td, f"sub_{seq}.dff")
+                    seq += 1
+                    with open(sub_dsf, "wb") as out_s:
+                        _write_dsf_header(out_s, channels, ch_type, sample_rate, take_bits, take_payload)
+                        left = take_payload
+                        while left > 0:
+                            buf = src_f.read(min(4 * 1024 * 1024, left))
+                            if not buf:
+                                break
+                            out_s.write(buf)
+                            left -= len(buf)
+                    in_flight.append((pool.submit(_encode_one_chunk, sub_dsf, sub_dff), sub_dsf, sub_dff, take_payload))
+                    remaining_payload -= take_payload
+                    remaining_bits = max(0, remaining_bits - take_bits)
+                    while len(in_flight) >= max_win:
+                        fut, _s_dsf, _s_dff, tp = in_flight.pop(0)
+                        dff_path = fut.result()
+                        yield from _drain_dff(dff_path)
+                        done_payload += tp
+                        if progress_cb and data_payload_bytes > 0:
+                            progress_cb(min(1.0, done_payload / data_payload_bytes))
+                while in_flight:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("DST encoding cancelled by user.")
+                    fut, _s_dsf, _s_dff, tp = in_flight.pop(0)
+                    dff_path = fut.result()
+                    yield from _drain_dff(dff_path)
+                    done_payload += tp
+                    if progress_cb and data_payload_bytes > 0:
+                        progress_cb(min(1.0, done_payload / data_payload_bytes))
+            finally:
+                for _fut, s_dsf, s_dff, _tp in in_flight:
+                    for p in (s_dsf, s_dff):
+                        if os.path.exists(p):
+                            try:
+                                os.remove(p)
+                            except OSError:
+                                pass
+
+
+def encode_planar_chunks_to_dst_frames_parallel(
+    chunk_iter: Iterator[tuple],
+    sample_rate: int = 2822400,
+    title: str = "",
+    workers: int = 1,
+    progress_cb=None,
+    cancel_event=None,
+) -> Iterator[bytes]:
+    """
+    Encode an iterator of `(ch_msb_bytes, progress_frac)` planar DSD chunks into DSTF frames
+    using a bounded parallel sliding window of up to `min(workers, 8)` chunks.
+    Strictly preserves frame order and deletes temp files immediately after yielding.
+    """
+    max_win = max(1, min(8, int(workers) if workers else 1))
+    with tempfile.TemporaryDirectory(prefix="sacd_dstp_") as td:
+        if max_win <= 1:
+            for ch_msb_bytes, frac in chunk_iter:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("DST encoding cancelled by user.")
+                yield from encode_planar_chunk_to_dst_frames(
+                    ch_msb_bytes,
+                    sample_rate=sample_rate,
+                    title=title,
+                    tmp_dir=td,
+                )
+                del ch_msb_bytes
+                if progress_cb is not None and frac is not None:
+                    progress_cb(frac)
+            return
+
+        def _write_and_encode(seq_idx: int, ch_msb_bytes: List[bytes]) -> str:
+            ch = len(ch_msb_bytes)
+            min_bytes = min(len(c) for c in ch_msb_bytes)
+            ch_type = _DSF_CH_TYPE.get(ch, ch)
+            padded_bytes = ((min_bytes + _DSF_BLOCK - 1) // _DSF_BLOCK) * _DSF_BLOCK
+            sample_count = min_bytes * 8
+            in_dsf = os.path.join(td, f"p_{seq_idx}.dsf")
+            out_dff = os.path.join(td, f"p_{seq_idx}.dff")
+            try:
+                ch_lsb = [
+                    ch_msb_bytes[c][:min_bytes].translate(_BIT_REV).ljust(padded_bytes, b"\x69")
+                    for c in range(ch)
+                ]
+                with open(in_dsf, "wb") as f:
+                    _write_dsf_header(f, ch, ch_type, sample_rate, sample_count, padded_bytes * ch)
+                    for off in range(0, padded_bytes, _DSF_BLOCK):
+                        for c in range(ch):
+                            f.write(ch_lsb[c][off : off + _DSF_BLOCK])
+                del ch_lsb
+                encode_dsf_file_to_dst_dff(in_dsf, out_dff, title=title)
+                try:
+                    os.remove(in_dsf)
                 except OSError:
                     pass
-                yield from iter_dst_frames_from_dff(sub_dff)
-            finally:
-                for p in (sub_dsf, sub_dff):
+                return out_dff
+            except Exception:
+                for p in (in_dsf, out_dff):
                     if os.path.exists(p):
                         try:
                             os.remove(p)
                         except OSError:
                             pass
+                raise
 
-            remaining_payload -= take_payload
-            remaining_bits = max(0, remaining_bits - take_bits)
-            done_payload += take_payload
-            if progress_cb and data_payload_bytes > 0:
-                progress_cb(min(1.0, done_payload / data_payload_bytes))
+        def _drain(dff_path: str) -> Iterator[bytes]:
+            try:
+                yield from iter_dst_frames_from_dff(dff_path)
+            finally:
+                if os.path.exists(dff_path):
+                    try:
+                        os.remove(dff_path)
+                    except OSError:
+                        pass
+
+        in_flight: List[tuple] = []
+        seq = 0
+        with ThreadPoolExecutor(max_workers=max_win) as pool:
+            try:
+                for ch_msb_bytes, frac in chunk_iter:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("DST encoding cancelled by user.")
+                    if not ch_msb_bytes or min(len(c) for c in ch_msb_bytes) == 0:
+                        continue
+                    fut = pool.submit(_write_and_encode, seq, ch_msb_bytes)
+                    in_flight.append((fut, frac))
+                    seq += 1
+                    while len(in_flight) >= max_win:
+                        done_fut, done_frac = in_flight.pop(0)
+                        yield from _drain(done_fut.result())
+                        if progress_cb is not None and done_frac is not None:
+                            progress_cb(done_frac)
+                while in_flight:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("DST encoding cancelled by user.")
+                    done_fut, done_frac = in_flight.pop(0)
+                    yield from _drain(done_fut.result())
+                    if progress_cb is not None and done_frac is not None:
+                        progress_cb(done_frac)
+            finally:
+                for done_fut, _done_frac in in_flight:
+                    try:
+                        if done_fut.done() and not done_fut.exception():
+                            p = done_fut.result()
+                            if os.path.exists(p):
+                                os.remove(p)
+                    except Exception:
+                        pass
 
 
 def encode_dsf_file_to_dst_dff(in_dsf: str, out_dff: str, title: str = "") -> str:

@@ -22,7 +22,9 @@ from sacd_studio.core.dst_encoder import (
     _DSF_QUANTUM_FRAMES,
     _find_cladst,
     encode_planar_chunk_to_dst_frames,
+    encode_planar_chunks_to_dst_frames_parallel,
 )
+from sacd_studio.services.tools_manager import get_parallel_workers
 from sacd_studio.core.sacd_builder import (
     AREA_TOC_START_LSN,
     AREA_TOC_SECTORS,
@@ -128,6 +130,7 @@ def _stream_repack_area(
     total_steps: int,
     progress_cb=None,
     cancel_event=None,
+    workers: int = 1,
 ) -> Dict:
     meta_tracks = [_meta_track_stub(area, t, disc) for t in area.tracks]
     dummy_toc = _build_area_toc(
@@ -206,8 +209,8 @@ def _stream_repack_area(
                 slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, _iter_pass_dst(), ch, cur_frame)
 
             elif (not src_is_dst) and use_dst:
-                # Plain DSD -> DST streaming in bounded LCM-aligned chunks (~9.2 MiB stereo)
-                def _iter_encoded_dst() -> Iterator[bytes]:
+                # Plain DSD -> DST streaming in bounded parallel LCM-aligned chunks (~9.2 MiB stereo each)
+                def _iter_plain_chunks():
                     bufs = [bytearray() for _ in range(ch)]
                     done_frames = 0
                     for fbytes in _all_frames():
@@ -221,35 +224,36 @@ def _stream_repack_area(
                             chunk = [bytes(bufs[c][:DST_CHUNK_BYTES_PER_CH]) for c in range(ch)]
                             for c in range(ch):
                                 del bufs[c][:DST_CHUNK_BYTES_PER_CH]
-                            yield from encode_planar_chunk_to_dst_frames(
-                                chunk,
-                                sample_rate=area.sample_rate,
-                                title=trk.title,
-                                tmp_dir=tmp_dir,
-                            )
-                            del chunk
-                            if progress_cb:
-                                frac = min(0.99, done_frames / est_frames)
-                                progress_cb(
-                                    step_offset + idx + frac,
-                                    total_steps,
-                                    f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(frac * 100)}%)",
-                                )
+                            yield chunk, min(0.99, done_frames / est_frames)
 
                     rem = min(len(b) for b in bufs)
                     if rem > 0:
                         tail = [bytes(bufs[c][:rem]) for c in range(ch)]
                         for b in bufs:
                             b.clear()
-                        yield from encode_planar_chunk_to_dst_frames(
-                            tail,
-                            sample_rate=area.sample_rate,
-                            title=trk.title,
-                            tmp_dir=tmp_dir,
-                        )
-                        del tail
+                        yield tail, 0.99
 
-                slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, _iter_encoded_dst(), ch, cur_frame)
+                def _on_dst_chunk_prog(frac: float, _i: int = idx, _t: str = trk.title) -> None:
+                    if progress_cb:
+                        progress_cb(
+                            step_offset + _i + min(0.99, frac),
+                            total_steps,
+                            f"{verb} {area.name} track {_i + 1}/{n_tracks}: {_t} ({int(frac * 100)}%)",
+                        )
+
+                slen, fcnt = _pack_and_write_dst_frames_streaming(
+                    out_f,
+                    encode_planar_chunks_to_dst_frames_parallel(
+                        _iter_plain_chunks(),
+                        sample_rate=area.sample_rate,
+                        title=trk.title,
+                        workers=workers,
+                        progress_cb=_on_dst_chunk_prog,
+                        cancel_event=cancel_event,
+                    ),
+                    ch,
+                    cur_frame,
+                )
 
             elif src_is_dst and (not use_dst):
                 # DST -> Plain DSD streaming in bounded 1,024-frame chunks (~13.65 s)
@@ -344,7 +348,7 @@ def reauthor_sacd_iso(
     while preserving all Scarlet Book metadata, ISRC codes, and extended track credits.
     Streams directly to disk with bounded RAM.
     """
-    del workers  # Streaming chunked pipeline keeps RAM strictly bounded regardless of thread count
+    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
     if os.path.abspath(src_iso_path) == os.path.abspath(out_iso_path):
         raise ValueError("Output ISO path must be different from the source ISO path.")
 
@@ -373,14 +377,14 @@ def reauthor_sacd_iso(
 
             if sel_stereo:
                 area1 = _stream_repack_area(
-                    out, disc, sel_stereo, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event
+                    out, disc, sel_stereo, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event, workers=eff_workers
                 )
                 cur_lsn = area1["next_lsn"]
                 step += len(sel_stereo.tracks)
 
             if sel_mch:
                 area2 = _stream_repack_area(
-                    out, disc, sel_mch, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event
+                    out, disc, sel_mch, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event, workers=eff_workers
                 )
                 cur_lsn = area2["next_lsn"]
 

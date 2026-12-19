@@ -119,6 +119,49 @@ def load_sdm_details() -> Tuple[Optional[ctypes.CDLL], bool, bool, bool]:
                     ctypes.c_int,
                     ctypes.POINTER(ctypes.c_double),
                 ]
+            if hasattr(dll, "sdm_upsample8x_and_modulate"):
+                dll.sdm_upsample8x_and_modulate.restype = None
+                dll.sdm_upsample8x_and_modulate.argtypes = [
+                    ctypes.POINTER(_SdmStateEx),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                ]
+            if hasattr(dll, "sdm_upsample8x_and_modulate_custom"):
+                dll.sdm_upsample8x_and_modulate_custom.restype = None
+                dll.sdm_upsample8x_and_modulate_custom.argtypes = [
+                    ctypes.POINTER(_SdmStateEx),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_double,
+                    ctypes.c_int,
+                ]
+            if hasattr(dll, "sdm_interleave_bytes"):
+                dll.sdm_interleave_bytes.restype = None
+                dll.sdm_interleave_bytes.argtypes = [
+                    ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.c_int,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_uint8),
+                ]
+            if hasattr(dll, "sdm_deinterleave_bytes"):
+                dll.sdm_deinterleave_bytes.restype = None
+                dll.sdm_deinterleave_bytes.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_int,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
+                ]
 
             _SDM_DLL = dll
             _SDM_HAS_EX = has_ex

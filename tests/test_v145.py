@@ -567,18 +567,25 @@ def test_6_streaming_reauthor_bounded_ram_and_percentages():
         assert any("%" in m for _, _, m in prog_plain), f"Expected percentage in progress messages: {prog_plain}"
         assert prog_plain[-1][0] == prog_plain[-1][1]
 
-        # 2. DST streaming compression encodes in bounded chunks (mocked cladst) and emits % progress
+        # 2. DST streaming compression encodes in bounded parallel chunks (mocked cladst) and emits % progress
+        from sacd_studio.core import dst_encoder
         seen_chunk_bytes = []
 
-        def _fake_chunk_enc(ch_msb_bytes, sample_rate=2822400, title="", tmp_dir=""):
-            seen_chunk_bytes.append(len(ch_msb_bytes[0]))
-            n_frames = max(1, len(ch_msb_bytes[0]) // 4704)
-            for _ in range(n_frames):
+        def _fake_dsf_enc(in_dsf: str, out_dff: str, title: str = "") -> str:
+            _ch, _ct, _sr, sc, _bs, _off, _pb = dst_encoder._read_dsf_header(in_dsf)
+            seen_chunk_bytes.append(sc // 8)
+            with open(out_dff, "wb") as f:
+                f.write(b"FAKE")
+            return out_dff
+
+        def _fake_iter_dff(path: str):
+            for _ in range(100):
                 yield b"\xAA\xBB\xCC\xDD"
 
         prog_dst = []
         with patch.object(sacd_reauthor, "DST_CHUNK_BYTES_PER_CH", 4704 * 100), \
-             patch.object(sacd_reauthor, "encode_planar_chunk_to_dst_frames", side_effect=_fake_chunk_enc):
+             patch.object(dst_encoder, "encode_dsf_file_to_dst_dff", side_effect=_fake_dsf_enc), \
+             patch.object(dst_encoder, "iter_dst_frames_from_dff", side_effect=_fake_iter_dff):
             res_dst = sacd_reauthor.reauthor_sacd_iso(
                 src_iso,
                 dst_out,
@@ -603,5 +610,109 @@ def test_6_streaming_reauthor_bounded_ram_and_percentages():
         with open("sacd_studio/ui/tabs/inspect_tab.py", "r", encoding="utf-8") as fh:
             inspect_tab_src = fh.read()
         assert inspect_tab_src.count('label = f"{pct}% — {msg}"') == 3
+
+
+def test_7_v154_simd_fused_sdm_interleave_and_io():
+    """Verify AVX2 FIR, fused C upsample+modulate parity, C interleaver/de-interleaver, buffered DFF, and batched ISO reads."""
+    import ctypes
+    import struct
+    from unittest.mock import patch
+    from sacd_studio.core import dst_encoder
+    from sacd_studio.core.sacd_extractor import _iter_sector_payloads, _read_sectors
+    from sacd_studio.dsp.sdm_native import _SdmStateEx, load_sdm_library
+
+    dll = load_sdm_library()
+    assert dll is not None, "Native libsdm5 must be compiled for v1.54 parity checks"
+
+    # 1. Fused C upsample8x + modulate bit-exact parity vs separate FIR + sdm_modulate_ex
+    rng = np.random.default_rng(154)
+    sig = (0.3 * np.sin(np.linspace(0, 40 * np.pi, 1024)) + 0.05 * rng.standard_normal(1024)).astype(np.float32)
+
+    m_sep = StreamingDsdModulator(channels=1, sdm_order="7th", sdm_dither="tpdf", dsd_preset="fast", workers=2)
+    m_fus = StreamingDsdModulator(channels=1, sdm_order="7th", sdm_dither="tpdf", dsd_preset="fast", workers=1)
+    try:
+        # Force separate path for m_sep (fir_workers=2) and fused path for m_fus (fir_workers=1)
+        out_sep = m_sep._run_channel(0, sig, is_last=True, fir_workers=2)
+        out_fus = m_fus._run_channel(0, sig, is_last=True, fir_workers=1)
+    finally:
+        m_sep.close()
+        m_fus.close()
+    assert len(out_sep) == 1024 and out_fus == out_sep
+
+    # 2. Native C interleave/de-interleave exact round-trip for 2ch and 6ch
+    for ch in (2, 6):
+        n_b = 4704
+        planes = [rng.integers(0, 256, size=n_b, dtype=np.uint8).tobytes() for _ in range(ch)]
+        in_ptrs = (ctypes.POINTER(ctypes.c_uint8) * ch)(
+            *(ctypes.cast(p, ctypes.POINTER(ctypes.c_uint8)) for p in planes)
+        )
+        inter = (ctypes.c_uint8 * (n_b * ch))()
+        dll.sdm_interleave_bytes(in_ptrs, ch, n_b, inter)
+        inter_b = bytes(inter)
+        for c in range(ch):
+            assert inter_b[c::ch] == planes[c]
+
+        out_bufs = [(ctypes.c_uint8 * n_b)() for _ in range(ch)]
+        out_ptrs = (ctypes.POINTER(ctypes.c_uint8) * ch)(*out_bufs)
+        dll.sdm_deinterleave_bytes(inter, ch, n_b, out_ptrs)
+        for c in range(ch):
+            assert bytes(out_bufs[c]) == planes[c]
+
+    with tempfile.TemporaryDirectory(prefix="sacd_v154_io_") as tmp:
+        # 3. Buffered iter_dst_frames_from_dff handles odd-sized DSTF payloads with pad byte
+        def _ck(cid: bytes, payload: bytes) -> bytes:
+            pad = b"\x00" if (len(payload) % 2 == 1) else b""
+            return cid + struct.pack(">Q", len(payload)) + payload + pad
+
+        expected_frames = [b"\x01\x02\x03", b"\x04\x05\x06\x07", b"\xAA\xBB\xCC\xDD\xEE"]
+        dst_body = b"".join(_ck(b"DSTF", fr) for fr in expected_frames)
+        dff_data = b"FRM8" + struct.pack(">Q", 4 + len(dst_body) + 12) + b"DSD " + _ck(b"DST ", dst_body)
+        dff_path = os.path.join(tmp, "odd.dff")
+        with open(dff_path, "wb") as f:
+            f.write(dff_data)
+        assert list(dst_encoder.iter_dst_frames_from_dff(dff_path)) == expected_frames
+
+        # 4. Batched _iter_sector_payloads matches _read_sectors byte-for-byte on 2048B & 2064B files
+        raw_2048 = rng.integers(0, 256, size=100 * 2048, dtype=np.uint8).tobytes()
+        p2048 = os.path.join(tmp, "s2048.bin")
+        with open(p2048, "wb") as f:
+            f.write(raw_2048)
+        with open(p2048, "rb") as f:
+            batched = list(_iter_sector_payloads(f, 2048, 0, 5, 70, batch_sectors=16))
+            expected = [_read_sectors(f, 2048, 0, 5 + i, 1) for i in range(70)]
+        assert batched == expected
+
+        sec2064_list = [b"\x11" * 12 + raw_2048[i * 2048 : (i + 1) * 2048] + b"\x22" * 4 for i in range(100)]
+        p2064 = os.path.join(tmp, "s2064.bin")
+        with open(p2064, "wb") as f:
+            f.write(b"".join(sec2064_list))
+        with open(p2064, "rb") as f:
+            batched_64 = list(_iter_sector_payloads(f, 2064, 12, 3, 65, batch_sectors=13))
+            expected_64 = [_read_sectors(f, 2064, 12, 3 + i, 1) for i in range(65)]
+        assert batched_64 == expected_64
+
+        # 5. Parallel iter_dst_frames_from_dsf_chunked preserves exact chunk order & cleans temp files
+        q_b = dst_encoder._DSF_QUANTUM_BYTES_PER_CH
+        big_dsf = os.path.join(tmp, "par.dsf")
+        with StreamingDsfWriter(big_dsf, 2, 2822400) as dw:
+            dw.write_planar([bytes([0x69]) * (q_b * 5), bytes([0x96]) * (q_b * 5)])
+
+        order_map = {}
+
+        def _mock_enc(in_dsf: str, out_dff: str, title: str = "") -> str:
+            idx_tag = os.path.basename(in_dsf).encode("ascii")
+            order_map[out_dff] = idx_tag
+            with open(out_dff, "wb") as f:
+                f.write(b"X")
+            return out_dff
+
+        def _mock_iter(path: str):
+            yield order_map[path]
+
+        with patch.object(dst_encoder, "encode_dsf_file_to_dst_dff", side_effect=_mock_enc), \
+             patch.object(dst_encoder, "iter_dst_frames_from_dff", side_effect=_mock_iter):
+            got = list(dst_encoder.iter_dst_frames_from_dsf_chunked(big_dsf, chunk_quanta=1, workers=4))
+        assert got == [f"sub_{i}.dsf".encode("ascii") for i in range(5)]
+
 
 
