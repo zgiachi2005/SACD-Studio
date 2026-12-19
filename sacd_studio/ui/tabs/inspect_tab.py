@@ -452,7 +452,10 @@ class InspectTabMixin:
         self.insp_progress.set(0)
 
         def on_prog(step, total, msg):
-            self.after(0, lambda: (self.insp_progress.set(step / max(1, total)), self.var_insp_status.set(msg)))
+            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
+            pct = int(round(frac * 100.0))
+            label = f"{pct}% — {msg}"
+            self.after(0, lambda f=frac, m=label: (self.insp_progress.set(f), self.var_insp_status.set(m)))
 
         def worker():
             try:
@@ -504,7 +507,10 @@ class InspectTabMixin:
         self.insp_progress.set(0)
 
         def on_prog(step, total, msg):
-            self.after(0, lambda: (self.insp_progress.set(step / max(1, total)), self.var_insp_status.set(msg)))
+            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
+            pct = int(round(frac * 100.0))
+            label = f"{pct}% — {msg}"
+            self.after(0, lambda f=frac, m=label: (self.insp_progress.set(f), self.var_insp_status.set(m)))
 
         def worker():
             try:
@@ -620,7 +626,10 @@ class InspectTabMixin:
         self.insp_progress.set(0)
 
         def on_prog(step, total, msg):
-            self.after(0, lambda: (self.insp_progress.set(step / max(1, total)), self.var_insp_status.set(msg)))
+            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
+            pct = int(round(frac * 100.0))
+            label = f"{pct}% — {msg}"
+            self.after(0, lambda f=frac, m=label: (self.insp_progress.set(f), self.var_insp_status.set(m)))
 
         def worker():
             try:

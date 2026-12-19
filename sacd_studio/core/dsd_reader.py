@@ -1701,7 +1701,7 @@ class StreamingDsdModulator:
         self.sdm5 = _load_sdm5_dll()
         self.use_custom = bool(custom_profile is not None and self.sdm5 is not None and _SDM_HAS_CUSTOM)
         self.eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
-        self._chunk_pcm = 352800
+        self._chunk_pcm = 176400
         self._pool: Optional[ThreadPoolExecutor] = (
             ThreadPoolExecutor(max_workers=min(max(self.channels, self.eff_workers), 16))
             if (self.sdm5 is not None and self.eff_workers > 1)

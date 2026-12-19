@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from sacd_studio.core.cue_utils import format_single_file_cue_text, write_cue_sheet, write_single_file_cue_sheet
 from sacd_studio.core.dst_encoder import _find_cladst
@@ -414,9 +414,8 @@ def inspect_sacd_iso(iso_path: str) -> SacdDiscInfo:
         )
 
 
-def _extract_raw_frames(disc: SacdDiscInfo, start_lsn: int, length_lsn: int) -> Tuple[List[bytes], bool]:
-    """Read sectors for one track and reassemble audio frames. Returns (frames, is_dst)."""
-    frames: List[bytes] = []
+def _iter_raw_frames(disc: SacdDiscInfo, start_lsn: int, length_lsn: int) -> Iterator[Tuple[bytes, bool]]:
+    """Stream reassembled audio frames for one track with O(1) RAM. Yields (frame_bytes, is_dst)."""
     cur = bytearray()
     started = False
     is_dst = False
@@ -450,14 +449,24 @@ def _extract_raw_frames(disc: SacdDiscInfo, start_lsn: int, length_lsn: int) -> 
                     continue
                 if fstart:
                     if started and cur:
-                        frames.append(bytes(cur))
+                        yield bytes(cur), is_dst
                     cur = bytearray(chunk)
                     started = True
                 elif started:
                     cur.extend(chunk)
 
     if started and cur:
-        frames.append(bytes(cur))
+        yield bytes(cur), is_dst
+
+
+def _extract_raw_frames(disc: SacdDiscInfo, start_lsn: int, length_lsn: int) -> Tuple[List[bytes], bool]:
+    """Read sectors for one track and reassemble audio frames. Returns (frames, is_dst)."""
+    frames: List[bytes] = []
+    is_dst = False
+    for idx, (frame, f_dst) in enumerate(_iter_raw_frames(disc, start_lsn, length_lsn)):
+        if idx == 0:
+            is_dst = f_dst
+        frames.append(frame)
     return frames, is_dst
 
 
@@ -1756,9 +1765,18 @@ def verify_sacd_iso(
                     elif compute_fingerprints:
                         dst_frames_fp.append(bytes(buf))
 
+                trk_len_safe = max(1, trk.length_lsn)
                 for i in range(trk.length_lsn):
                     if cancel_event is not None and (i & 255) == 0 and cancel_event.is_set():
                         raise ExtractCancelledError("Verification cancelled by user.")
+                    if progress_cb and i > 0 and (i & 2047) == 0:
+                        frac = min(0.99, i / trk_len_safe)
+                        overall_pct = int(min(99, (done_tracks + frac) * 100.0 / total_tracks))
+                        progress_cb(
+                            done_tracks + frac,
+                            total_tracks,
+                            f"Verifying {area.name} track {trk.index}/{len(area.tracks)}: {trk.title} ({overall_pct}%)",
+                        )
                     sec = _read_sectors(f, disc.sector_size, disc.data_offset, trk.start_lsn + i, 1)
                     if len(sec) < 2048:
                         t_errors.append(f"Truncated sector at LSN {trk.start_lsn + i}.")

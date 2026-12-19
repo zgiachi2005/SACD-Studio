@@ -307,10 +307,11 @@ def convert_2064_to_2048_iso(
                 dst.write(np.ascontiguousarray(arr[:, 12:2060]).tobytes())
                 sectors_done += n_sec
                 if progress_cb:
+                    pct = int(min(100, sectors_done * 100 / max(1, total_sectors)))
                     progress_cb(
                         sectors_done,
                         max(1, total_sectors),
-                        f"Stripping 2064B headers/EDC: {sectors_done:,}/{total_sectors:,} sectors",
+                        f"Stripping 2064B headers/EDC: {sectors_done:,}/{total_sectors:,} sectors ({pct}%)",
                     )
     except Exception:
         if os.path.isfile(out_iso_path):

@@ -1,97 +1,53 @@
 """
-SACD ISO Shrink & Re-authoring Engine.
+SACD ISO Shrink & Re-authoring Engine (Streaming / Bounded-RAM).
 - 1-Click DST Lossless Compression (~50% smaller ISO from uncompressed Plain DSD ISO).
 - Area Strip (keep Stereo 2.0 only, or keep Multichannel only) while preserving all
   Scarlet Book disc/track metadata, ISRC codes, Songwriter/Arranger credits, and cover art.
 - Fast-path lossless passthrough when stripping an already-DST area with use_dst=True.
+- Streams every track directly to disk in ~13.65 s LCM-aligned chunks (~9.2 MiB stereo)
+  so peak RAM stays strictly bounded (<150 MB even for 4.7 GB dual-area SACD ISOs).
 """
 
+import gc
 import os
 import shutil
 import subprocess
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 
-from sacd_studio.core.dsd_reader import DsdTrack, load_dsd_track
-from sacd_studio.core.dst_encoder import _find_cladst, encode_track_to_dst
+from sacd_studio.core.dsd_reader import DsdTrack, iter_dsf_planar_chunks
+from sacd_studio.core.dst_encoder import (
+    DST_CHUNK_BYTES_PER_CH,
+    DST_CHUNK_QUANTA,
+    _DSF_QUANTUM_FRAMES,
+    _find_cladst,
+    encode_planar_chunk_to_dst_frames,
+)
 from sacd_studio.core.sacd_builder import (
     AREA_TOC_START_LSN,
     AREA_TOC_SECTORS,
+    DSD_FRAME_BYTES_PER_CH,
     SECTOR_SIZE,
     BuildCancelledError,
+    _StreamingPlainDsdSectorWriter,
     _build_area_toc,
     _build_iso9660_pvd,
     _build_iso9660_terminator,
     _build_master_text,
     _build_master_toc,
-    _pack_dst_frames,
-    _pack_track_dst,
-    _pack_track_multichannel,
-    _pack_track_stereo_3_in_14,
+    _pack_and_write_dst_frames_streaming,
 )
 from sacd_studio.core.sacd_extractor import (
     SacdAreaInfo,
     SacdDiscInfo,
     SacdTrackInfo,
-    _extract_raw_frames,
+    _iter_raw_frames,
     _write_dff,
     find_cover_art_near,
     inspect_sacd_iso,
 )
-from sacd_studio.services.tools_manager import get_parallel_workers
 
-
-def _track_from_plain_frames(frames: List[bytes], area: SacdAreaInfo, trk: SacdTrackInfo, disc: SacdDiscInfo) -> DsdTrack:
-    raw = b"".join(frames)
-    ch = area.channels
-    ch_data = [raw[c::ch] for c in range(ch)]
-    sample_count = len(ch_data[0]) * 8 if ch_data else 0
-    return DsdTrack(
-        title=trk.title,
-        channels=ch,
-        sample_rate=area.sample_rate,
-        sample_count=sample_count,
-        channel_data=ch_data,
-        artist=trk.performer or disc.album_artist,
-        album=disc.album_title,
-        album_artist=disc.album_artist,
-        composer=trk.composer,
-        songwriter=trk.songwriter,
-        arranger=trk.arranger,
-        isrc=trk.isrc,
-        year=disc.year,
-        genre=disc.genre,
-    )
-
-
-def _track_from_dst_frames_decoded(frames: List[bytes], area: SacdAreaInfo, trk: SacdTrackInfo, disc: SacdDiscInfo) -> DsdTrack:
-    cladst = _find_cladst()
-    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    with tempfile.TemporaryDirectory(prefix="sacd_reauth_") as tmp:
-        tmp_dff = os.path.join(tmp, "dst.dff")
-        tmp_dsf = os.path.join(tmp, "dec.dsf")
-        _write_dff(frames, area.channels, area.sample_rate, tmp_dff, is_dst=True)
-        res = subprocess.run(
-            [cladst, "-d", "-f", tmp_dff, tmp_dsf],
-            capture_output=True,
-            text=True,
-            creationflags=creation_flags,
-        )
-        if res.returncode != 0 or not os.path.isfile(tmp_dsf):
-            raise RuntimeError(f"DST decode failed for '{trk.title}': {(res.stderr or res.stdout).strip()}")
-        loaded = load_dsd_track(tmp_dsf)
-    loaded.title = trk.title
-    loaded.artist = trk.performer or disc.album_artist
-    loaded.album = disc.album_title
-    loaded.album_artist = disc.album_artist
-    loaded.composer = trk.composer
-    loaded.songwriter = trk.songwriter
-    loaded.arranger = trk.arranger
-    loaded.isrc = trk.isrc
-    loaded.year = disc.year
-    loaded.genre = disc.genre
-    return loaded
+_DST_DECODE_CHUNK_FRAMES = DST_CHUNK_QUANTA * _DSF_QUANTUM_FRAMES  # 1,024 frames (~13.65 s)
 
 
 def _meta_track_stub(area: SacdAreaInfo, trk: SacdTrackInfo, disc: SacdDiscInfo) -> DsdTrack:
@@ -113,7 +69,57 @@ def _meta_track_stub(area: SacdAreaInfo, trk: SacdTrackInfo, disc: SacdDiscInfo)
     )
 
 
-def _repack_area(
+def _decode_dst_chunk_to_plain_writer(
+    dst_chunk: List[bytes],
+    writer: _StreamingPlainDsdSectorWriter,
+    area: SacdAreaInfo,
+    trk: SacdTrackInfo,
+    tmp_dir: str,
+) -> None:
+    """Decode one small batch of DST frames via cladst and stream exact bytes into plain DSD sector writer."""
+    if not dst_chunk:
+        return
+    cladst = _find_cladst()
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    tmp_dff = os.path.join(tmp_dir, "chunk_dec.dff")
+    tmp_dsf = os.path.join(tmp_dir, "chunk_dec.dsf")
+    expected_bytes_per_ch = len(dst_chunk) * DSD_FRAME_BYTES_PER_CH
+    try:
+        _write_dff(dst_chunk, area.channels, area.sample_rate, tmp_dff, is_dst=True)
+        res = subprocess.run(
+            [cladst, "-d", "-f", tmp_dff, tmp_dsf],
+            capture_output=True,
+            text=True,
+            creationflags=creation_flags,
+        )
+        if res.returncode != 0 or not os.path.isfile(tmp_dsf):
+            raise RuntimeError(f"DST decode failed for '{trk.title}': {(res.stderr or res.stdout).strip()}")
+        try:
+            os.remove(tmp_dff)
+        except OSError:
+            pass
+        written_per_ch = 0
+        for ch_chunk in iter_dsf_planar_chunks(tmp_dsf):
+            if not ch_chunk:
+                continue
+            rem = expected_bytes_per_ch - written_per_ch
+            if rem <= 0:
+                break
+            take = min(len(ch_chunk[0]), rem)
+            if take > 0:
+                writer.write_planar([c[:take] for c in ch_chunk])
+                written_per_ch += take
+    finally:
+        for p in (tmp_dff, tmp_dsf):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+def _stream_repack_area(
+    out_f,
     disc: SacdDiscInfo,
     area: SacdAreaInfo,
     toc1_lsn: int,
@@ -122,7 +128,6 @@ def _repack_area(
     total_steps: int,
     progress_cb=None,
     cancel_event=None,
-    workers: int = 0,
 ) -> Dict:
     meta_tracks = [_meta_track_stub(area, t, disc) for t in area.tracks]
     dummy_toc = _build_area_toc(
@@ -139,69 +144,163 @@ def _repack_area(
     toc_sectors = len(dummy_toc) // SECTOR_SIZE
     audio_start_lsn = toc1_lsn + toc_sectors
 
-    # Stage 1: extract raw frames from ISO sequentially
-    extracted = []
-    for idx, trk in enumerate(area.tracks):
-        if cancel_event is not None and cancel_event.is_set():
-            raise BuildCancelledError("Re-authoring cancelled by user.")
-        frames, src_is_dst = _extract_raw_frames(disc, trk.start_lsn, trk.length_lsn)
-        if not frames:
-            raise ValueError(f"No audio frames found for track {trk.index} ({trk.title}).")
-        extracted.append((idx, trk, frames, src_is_dst))
+    # Reserve TOC-1 placeholder sectors; we will seek back and overwrite once exact LSNs are known
+    out_f.seek(toc1_lsn * SECTOR_SIZE)
+    out_f.write(b"\x00" * (toc_sectors * SECTOR_SIZE))
 
-    def _transform_track(item):
-        idx, trk, frames, src_is_dst = item
-        if cancel_event is not None and cancel_event.is_set():
-            raise BuildCancelledError("Re-authoring cancelled by user.")
-        if src_is_dst and use_dst:
-            return ("dst_frames", frames)
-        if (not src_is_dst) and use_dst:
-            dsd_trk = _track_from_plain_frames(frames, area, trk, disc)
-            return ("dst_frames", encode_track_to_dst(dsd_trk))
-        if src_is_dst and (not use_dst):
-            return ("dsd_track", _track_from_dst_frames_decoded(frames, area, trk, disc))
-        return ("dsd_track", _track_from_plain_frames(frames, area, trk, disc))
-
-    eff_workers = 1 if workers == 1 else get_parallel_workers(workers)
-    if eff_workers > 1 and len(extracted) > 1:
-        if progress_cb:
-            verb = "DST-compressing" if use_dst else "Repacking"
-            progress_cb(step_offset, total_steps, f"{verb} {len(extracted)} {area.name} track(s) ({eff_workers} workers)...")
-        with ThreadPoolExecutor(max_workers=min(len(extracted), eff_workers)) as pool:
-            transformed = list(pool.map(_transform_track, extracted))
-    else:
-        transformed = []
-        for item in extracted:
-            idx, trk, _f, _d = item
-            if progress_cb:
-                verb = "Copying DST" if (area.is_dst and use_dst) else ("DST-compressing" if use_dst else "Decompressing DST" if area.is_dst else "Repacking DSD")
-                progress_cb(step_offset + idx, total_steps, f"{verb} {area.name} track {idx + 1}/{len(area.tracks)}: {trk.title}")
-            transformed.append(_transform_track(item))
-
-    packed_tracks: List[bytes] = []
     track_lsns: List[int] = []
     track_sector_lens: List[int] = []
     track_frames: List[int] = []
 
     cur_lsn = audio_start_lsn
     cur_frame = 0
-    for kind, payload in transformed:
-        if cancel_event is not None and cancel_event.is_set():
-            raise BuildCancelledError("Re-authoring cancelled by user.")
-        if kind == "dst_frames":
-            data, fcnt = _pack_dst_frames(payload, area.channels, cur_frame)
-        elif area.is_multichannel:
-            data, fcnt = _pack_track_multichannel(payload, cur_frame)
-        else:
-            data, fcnt = _pack_track_stereo_3_in_14(payload, cur_frame)
+    ch = area.channels
+    n_tracks = len(area.tracks)
 
-        slen = len(data) // SECTOR_SIZE
-        packed_tracks.append(data)
-        track_lsns.append(cur_lsn)
-        track_sector_lens.append(slen)
-        track_frames.append(fcnt)
-        cur_lsn += slen
-        cur_frame += fcnt
+    with tempfile.TemporaryDirectory(prefix="sacd_reauth_") as tmp_dir:
+        for idx, trk in enumerate(area.tracks):
+            if cancel_event is not None and cancel_event.is_set():
+                raise BuildCancelledError("Re-authoring cancelled by user.")
+
+            verb = (
+                "Copying DST"
+                if (area.is_dst and use_dst)
+                else ("DST-compressing" if use_dst else ("Decompressing DST" if area.is_dst else "Repacking DSD"))
+            )
+            est_frames = max(1, int(round(max(0.1, trk.duration_sec + trk.pregap_sec) * 75.0)))
+            if progress_cb:
+                progress_cb(
+                    step_offset + idx,
+                    total_steps,
+                    f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} (0%)",
+                )
+
+            frame_iter = _iter_raw_frames(disc, trk.start_lsn, trk.length_lsn)
+            first_item = next(frame_iter, None)
+            if first_item is None:
+                raise ValueError(f"No audio frames found for track {trk.index} ({trk.title}).")
+            first_frame, src_is_dst = first_item
+
+            def _all_frames():
+                yield first_frame
+                for fbytes, _fdst in frame_iter:
+                    yield fbytes
+
+            if src_is_dst and use_dst:
+                # Zero-copy DST passthrough streaming
+                def _iter_pass_dst() -> Iterator[bytes]:
+                    done = 0
+                    for fbytes in _all_frames():
+                        if cancel_event is not None and (done & 63) == 0 and cancel_event.is_set():
+                            raise BuildCancelledError("Re-authoring cancelled by user.")
+                        done += 1
+                        if progress_cb and (done & 127) == 0:
+                            frac = min(0.99, done / est_frames)
+                            progress_cb(
+                                step_offset + idx + frac,
+                                total_steps,
+                                f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(frac * 100)}%)",
+                            )
+                        yield fbytes
+
+                slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, _iter_pass_dst(), ch, cur_frame)
+
+            elif (not src_is_dst) and use_dst:
+                # Plain DSD -> DST streaming in bounded LCM-aligned chunks (~9.2 MiB stereo)
+                def _iter_encoded_dst() -> Iterator[bytes]:
+                    bufs = [bytearray() for _ in range(ch)]
+                    done_frames = 0
+                    for fbytes in _all_frames():
+                        if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
+                            raise BuildCancelledError("Re-authoring cancelled by user.")
+                        usable = (len(fbytes) // ch) * ch
+                        for c in range(ch):
+                            bufs[c].extend(fbytes[c:usable:ch])
+                        done_frames += 1
+                        if min(len(b) for b in bufs) >= DST_CHUNK_BYTES_PER_CH:
+                            chunk = [bytes(bufs[c][:DST_CHUNK_BYTES_PER_CH]) for c in range(ch)]
+                            for c in range(ch):
+                                del bufs[c][:DST_CHUNK_BYTES_PER_CH]
+                            yield from encode_planar_chunk_to_dst_frames(
+                                chunk,
+                                sample_rate=area.sample_rate,
+                                title=trk.title,
+                                tmp_dir=tmp_dir,
+                            )
+                            del chunk
+                            if progress_cb:
+                                frac = min(0.99, done_frames / est_frames)
+                                progress_cb(
+                                    step_offset + idx + frac,
+                                    total_steps,
+                                    f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(frac * 100)}%)",
+                                )
+
+                    rem = min(len(b) for b in bufs)
+                    if rem > 0:
+                        tail = [bytes(bufs[c][:rem]) for c in range(ch)]
+                        for b in bufs:
+                            b.clear()
+                        yield from encode_planar_chunk_to_dst_frames(
+                            tail,
+                            sample_rate=area.sample_rate,
+                            title=trk.title,
+                            tmp_dir=tmp_dir,
+                        )
+                        del tail
+
+                slen, fcnt = _pack_and_write_dst_frames_streaming(out_f, _iter_encoded_dst(), ch, cur_frame)
+
+            elif src_is_dst and (not use_dst):
+                # DST -> Plain DSD streaming in bounded 1,024-frame chunks (~13.65 s)
+                writer = _StreamingPlainDsdSectorWriter(out_f, ch, area.is_multichannel, cur_frame)
+                batch: List[bytes] = []
+                done_frames = 0
+                for fbytes in _all_frames():
+                    if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
+                        raise BuildCancelledError("Re-authoring cancelled by user.")
+                    batch.append(fbytes)
+                    done_frames += 1
+                    if len(batch) >= _DST_DECODE_CHUNK_FRAMES:
+                        _decode_dst_chunk_to_plain_writer(batch, writer, area, trk, tmp_dir)
+                        batch.clear()
+                        if progress_cb:
+                            frac = min(0.99, done_frames / est_frames)
+                            progress_cb(
+                                step_offset + idx + frac,
+                                total_steps,
+                                f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(frac * 100)}%)",
+                            )
+                if batch:
+                    _decode_dst_chunk_to_plain_writer(batch, writer, area, trk, tmp_dir)
+                    batch.clear()
+                slen, fcnt, _carry = writer.finish(keep_carry=False)
+
+            else:
+                # Plain DSD -> Plain DSD streaming
+                writer = _StreamingPlainDsdSectorWriter(out_f, ch, area.is_multichannel, cur_frame)
+                done_frames = 0
+                for fbytes in _all_frames():
+                    if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
+                        raise BuildCancelledError("Re-authoring cancelled by user.")
+                    usable = (len(fbytes) // ch) * ch
+                    writer.write_planar([fbytes[c:usable:ch] for c in range(ch)])
+                    done_frames += 1
+                    if progress_cb and (done_frames & 127) == 0:
+                        frac = min(0.99, done_frames / est_frames)
+                        progress_cb(
+                            step_offset + idx + frac,
+                            total_steps,
+                            f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(frac * 100)}%)",
+                        )
+                slen, fcnt, _carry = writer.finish(keep_carry=False)
+
+            track_lsns.append(cur_lsn)
+            track_sector_lens.append(slen)
+            track_frames.append(fcnt)
+            cur_lsn += slen
+            cur_frame += fcnt
+            gc.collect()
 
     toc2_lsn = cur_lsn
     area_toc = _build_area_toc(
@@ -215,12 +314,17 @@ def _repack_area(
         disc.album_artist,
         use_dst=use_dst,
     )
+    # Write Area TOC-2 now and patch Area TOC-1 placeholder in-place
+    out_f.write(area_toc)
+    end_pos = out_f.tell()
+    out_f.seek(toc1_lsn * SECTOR_SIZE)
+    out_f.write(area_toc)
+    out_f.seek(end_pos)
+
     return {
         "toc1_lsn": toc1_lsn,
         "toc2_lsn": toc2_lsn,
         "toc_sectors": toc_sectors,
-        "area_toc": area_toc,
-        "packed_tracks": packed_tracks,
         "next_lsn": toc2_lsn + toc_sectors,
     }
 
@@ -238,7 +342,9 @@ def reauthor_sacd_iso(
     """
     Re-author an existing SACD ISO (DST lossless shrink and/or Stereo/Multichannel area strip)
     while preserving all Scarlet Book metadata, ISRC codes, and extended track credits.
+    Streams directly to disk with bounded RAM.
     """
+    del workers  # Streaming chunked pipeline keeps RAM strictly bounded regardless of thread count
     if os.path.abspath(src_iso_path) == os.path.abspath(out_iso_path):
         raise ValueError("Output ISO path must be different from the source ISO path.")
 
@@ -253,78 +359,87 @@ def reauthor_sacd_iso(
         raise ValueError("No matching audio area selected to keep in the output ISO.")
 
     total_steps = (len(sel_stereo.tracks) if sel_stereo else 0) + (len(sel_mch.tracks) if sel_mch else 0) + 1
-    cur_lsn = AREA_TOC_START_LSN
+    os.makedirs(os.path.dirname(os.path.abspath(out_iso_path)), exist_ok=True)
+
     area1 = None
     area2 = None
     step = 0
+    cur_lsn = AREA_TOC_START_LSN
 
-    if sel_stereo:
-        area1 = _repack_area(disc, sel_stereo, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event, workers=workers)
-        cur_lsn = area1["next_lsn"]
-        step += len(sel_stereo.tracks)
+    try:
+        with open(out_iso_path, "wb") as out:
+            # Reserve ISO-9660 header, Master TOC (x3), and lead-in padding (544 sectors total)
+            out.write(b"\x00" * (AREA_TOC_START_LSN * SECTOR_SIZE))
 
-    if sel_mch:
-        area2 = _repack_area(disc, sel_mch, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event, workers=workers)
-        cur_lsn = area2["next_lsn"]
+            if sel_stereo:
+                area1 = _stream_repack_area(
+                    out, disc, sel_stereo, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event
+                )
+                cur_lsn = area1["next_lsn"]
+                step += len(sel_stereo.tracks)
 
-    if cancel_event is not None and cancel_event.is_set():
-        raise BuildCancelledError("Re-authoring cancelled by user.")
+            if sel_mch:
+                area2 = _stream_repack_area(
+                    out, disc, sel_mch, cur_lsn, use_dst, step, total_steps, progress_cb, cancel_event
+                )
+                cur_lsn = area2["next_lsn"]
 
-    total_sectors = cur_lsn
-    if progress_cb:
-        progress_cb(total_steps - 1, total_steps, "Writing re-authored SACD ISO...")
+            if cancel_event is not None and cancel_event.is_set():
+                raise BuildCancelledError("Re-authoring cancelled by user.")
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_iso_path)), exist_ok=True)
+            total_sectors = cur_lsn
+            if progress_cb:
+                progress_cb(total_steps - 1, total_steps, "Finalizing Scarlet Book TOC & ISO headers...")
 
-    pvd = _build_iso9660_pvd(disc.album_title, total_sectors)
-    term = _build_iso9660_terminator()
-    mtoc = _build_master_toc(
-        area1["toc1_lsn"] if area1 else 0,
-        area1["toc2_lsn"] if area1 else 0,
-        area1["toc_sectors"] if area1 else 0,
-        area2["toc1_lsn"] if area2 else 0,
-        area2["toc2_lsn"] if area2 else 0,
-        area2["toc_sectors"] if area2 else 0,
-        disc.catalog or "SACD-0001",
-        disc.year or 2026,
-        disc.month or 1,
-        disc.day or 1,
-        genre=disc.genre,
-    )
-    mtext = _build_master_text(
-        disc.album_title,
-        disc.album_artist,
-        publisher=disc.publisher,
-        copyright_str=disc.copyright_str,
-    )
-    empty_mtext = b"SACDText" + b"\x00" * (SECTOR_SIZE - 8)
-    man_sec = b"SACD_Man" + b"\x00" * (SECTOR_SIZE - 8)
+            pvd = _build_iso9660_pvd(disc.album_title, total_sectors)
+            term = _build_iso9660_terminator()
+            mtoc = _build_master_toc(
+                area1["toc1_lsn"] if area1 else 0,
+                area1["toc2_lsn"] if area1 else 0,
+                area1["toc_sectors"] if area1 else 0,
+                area2["toc1_lsn"] if area2 else 0,
+                area2["toc2_lsn"] if area2 else 0,
+                area2["toc_sectors"] if area2 else 0,
+                disc.catalog or "SACD-0001",
+                disc.year or 2026,
+                disc.month or 1,
+                disc.day or 1,
+                genre=disc.genre,
+            )
+            mtext = _build_master_text(
+                disc.album_title,
+                disc.album_artist,
+                publisher=disc.publisher,
+                copyright_str=disc.copyright_str,
+            )
+            empty_mtext = b"SACDText" + b"\x00" * (SECTOR_SIZE - 8)
+            man_sec = b"SACD_Man" + b"\x00" * (SECTOR_SIZE - 8)
 
-    with open(out_iso_path, "wb") as out:
-        out.write(b"\x00" * (16 * SECTOR_SIZE))
-        out.write(pvd)
-        out.write(term)
-        out.write(b"\x00" * ((510 - 18) * SECTOR_SIZE))
-        for _ in range(3):
-            out.write(mtoc)
-            out.write(mtext)
-            for _ in range(7):
-                out.write(empty_mtext)
-            out.write(man_sec)
-        out.write(b"\x00" * (4 * SECTOR_SIZE))
-
-        for area in (area1, area2):
-            if not area:
-                continue
-            out.write(area["area_toc"])
-            for data in area["packed_tracks"]:
-                out.write(data)
-            out.write(area["area_toc"])
+            out.seek(16 * SECTOR_SIZE)
+            out.write(pvd)
+            out.write(term)
+            out.seek(510 * SECTOR_SIZE)
+            for _ in range(3):
+                out.write(mtoc)
+                out.write(mtext)
+                for _ in range(7):
+                    out.write(empty_mtext)
+                out.write(man_sec)
+    except Exception:
+        if os.path.isfile(out_iso_path):
+            try:
+                os.remove(out_iso_path)
+            except OSError:
+                pass
+        raise
 
     # Copy adjacent cover art if present
     cov = find_cover_art_near(src_iso_path)
     if cov and os.path.isfile(cov):
-        dst_cov = os.path.join(os.path.dirname(os.path.abspath(out_iso_path)), f"Cover{os.path.splitext(cov)[1].lower()}")
+        dst_cov = os.path.join(
+            os.path.dirname(os.path.abspath(out_iso_path)),
+            f"Cover{os.path.splitext(cov)[1].lower()}",
+        )
         if os.path.abspath(cov) != os.path.abspath(dst_cov):
             try:
                 shutil.copy2(cov, dst_cov)

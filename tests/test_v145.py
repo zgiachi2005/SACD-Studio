@@ -535,3 +535,73 @@ def test_5_chunked_dst_encoding_bounded_ram_and_alignment():
         assert c_frames == [b"\x01\x02"]
         assert os.listdir(work_sub) == []
 
+
+def test_6_streaming_reauthor_bounded_ram_and_percentages():
+    """Verify streaming reauthor_sacd_iso emits chunk-level DST progress and never buffers whole ISOs."""
+    from unittest.mock import patch
+    from sacd_studio.core import sacd_reauthor
+    from sacd_studio.core.sacd_extractor import inspect_sacd_iso, verify_sacd_iso
+
+    with tempfile.TemporaryDirectory(prefix="sacd_v153_reauth_") as tmp:
+        src_iso = os.path.join(tmp, "src.iso")
+        plain_out = os.path.join(tmp, "out_plain.iso")
+        dst_out = os.path.join(tmp, "out_dst.iso")
+
+        # 2 tracks x 300 frames = ~4s each (enough to verify multi-track streaming & progress)
+        t1 = _make_dsd_track("First", 2, frames=300, seed=11)
+        t2 = _make_dsd_track("Second", 2, frames=300, seed=22)
+        build_sacd_iso(tracks=[t1, t2], output_iso_path=src_iso, album_title="Reauth Stream")
+
+        # 1. Plain streaming repack preserves integrity & emits incremental percentages
+        prog_plain = []
+        sacd_reauthor.reauthor_sacd_iso(
+            src_iso,
+            plain_out,
+            keep_stereo=True,
+            keep_mch=False,
+            use_dst=False,
+            workers=4,
+            progress_cb=lambda s, t, m: prog_plain.append((s, t, m)),
+        )
+        assert verify_sacd_iso(inspect_sacd_iso(plain_out)).passed
+        assert any("%" in m for _, _, m in prog_plain), f"Expected percentage in progress messages: {prog_plain}"
+        assert prog_plain[-1][0] == prog_plain[-1][1]
+
+        # 2. DST streaming compression encodes in bounded chunks (mocked cladst) and emits % progress
+        seen_chunk_bytes = []
+
+        def _fake_chunk_enc(ch_msb_bytes, sample_rate=2822400, title="", tmp_dir=""):
+            seen_chunk_bytes.append(len(ch_msb_bytes[0]))
+            n_frames = max(1, len(ch_msb_bytes[0]) // 4704)
+            for _ in range(n_frames):
+                yield b"\xAA\xBB\xCC\xDD"
+
+        prog_dst = []
+        with patch.object(sacd_reauthor, "DST_CHUNK_BYTES_PER_CH", 4704 * 100), \
+             patch.object(sacd_reauthor, "encode_planar_chunk_to_dst_frames", side_effect=_fake_chunk_enc):
+            res_dst = sacd_reauthor.reauthor_sacd_iso(
+                src_iso,
+                dst_out,
+                keep_stereo=True,
+                keep_mch=False,
+                use_dst=True,
+                workers=4,
+                progress_cb=lambda s, t, m: prog_dst.append((s, t, m)),
+            )
+
+        assert res_dst["use_dst"] is True
+        assert os.path.isfile(dst_out)
+        # Each track (300 frames) must be split into 3 bounded chunks of 100 frames
+        assert len(seen_chunk_bytes) == 6
+        assert all(b == 4704 * 100 for b in seen_chunk_bytes)
+        assert any("(33%)" in m or "(66%)" in m for _, _, m in prog_dst), f"Expected chunk % in: {prog_dst}"
+        # Monotonic overall step progression
+        steps = [s for s, _, _ in prog_dst]
+        assert all(a <= b for a, b in zip(steps, steps[1:]))
+
+        # 3. Ensure inspect_tab.py formats overall percentage in all 3 progress callbacks
+        with open("sacd_studio/ui/tabs/inspect_tab.py", "r", encoding="utf-8") as fh:
+            inspect_tab_src = fh.read()
+        assert inspect_tab_src.count('label = f"{pct}% — {msg}"') == 3
+
+

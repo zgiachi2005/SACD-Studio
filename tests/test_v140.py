@@ -490,7 +490,7 @@ def test_5_dop_volume_lock_settings_and_gui_ast(tmp: Path):
     finally:
         player.cleanup()
 
-    assert APP_VERSION in ("1.40", "1.50", "1.51", "1.52")
+    assert APP_VERSION in ("1.40", "1.50", "1.51", "1.52", "1.53")
     assert DEFAULT_SETTINGS["audio_output_mode"] == "wasapi_shared"
     assert DEFAULT_SETTINGS["audio_device_id"] == ""
     assert DEFAULT_SETTINGS["audio_device_name"] == "System Default"
