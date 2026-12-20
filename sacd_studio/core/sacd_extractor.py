@@ -742,6 +742,149 @@ def _produce_dsf_from_frames(
         _append_id3_to_dsf(target_dsf, id3)
 
 
+def _stream_iso_track_to_dsf(
+    disc: SacdDiscInfo,
+    area: SacdAreaInfo,
+    track: SacdTrackInfo,
+    target_dsf: str,
+    id3: bytes = b"",
+    workers: int = 1,
+) -> Tuple[int, bool]:
+    """
+    Stream one SACD ISO track (Plain DSD or DST) directly to a DSF file with bounded RAM.
+    For DST tracks, decodes in 1,024-frame (~13.65 s) chunks (optionally parallelized).
+    Returns `(frame_count, src_is_dst)`.
+    """
+    from sacd_studio.core.dsd_reader import StreamingDsfWriter, iter_dsf_planar_chunks
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    ch = area.channels
+    frame_iter = _iter_raw_frames(disc, track.start_lsn, track.length_lsn)
+    first_item = next(frame_iter, None)
+    if first_item is None:
+        return 0, False
+    first_frame, is_dst = first_item
+
+    def _all_frames():
+        yield first_frame
+        for fb, _fd in frame_iter:
+            yield fb
+
+    frame_count = 0
+    if not is_dst:
+        with StreamingDsfWriter(target_dsf, ch, area.sample_rate) as dw:
+            for fbytes in _all_frames():
+                usable = (len(fbytes) // ch) * ch
+                if usable > 0:
+                    dw.write_planar([fbytes[c:usable:ch] for c in range(ch)])
+                frame_count += 1
+        _append_id3_to_dsf(target_dsf, id3)
+        return frame_count, False
+
+    cladst = _find_cladst()
+    chunk_frames = 1024  # ~13.65 s per bounded DST decode chunk
+    max_win = max(1, min(8, int(workers) if workers else 1))
+    frame_bytes_per_ch = 4704
+
+    def _decode_batch(td: str, seq_i: int, batch_frames: List[bytes]) -> Tuple[str, int]:
+        tmp_dff = os.path.join(td, f"d_{seq_i}.dff")
+        tmp_dsf = os.path.join(td, f"d_{seq_i}.dsf")
+        try:
+            _write_dff(batch_frames, ch, area.sample_rate, tmp_dff, is_dst=True)
+            res = subprocess.run(
+                [cladst, "-d", "-f", tmp_dff, tmp_dsf],
+                capture_output=True,
+                text=True,
+                creationflags=creation_flags,
+            )
+            try:
+                os.remove(tmp_dff)
+            except OSError:
+                pass
+            if res.returncode != 0 or not os.path.isfile(tmp_dsf):
+                raise RuntimeError(f"DST decode failed: {(res.stderr or res.stdout).strip()}")
+            return tmp_dsf, len(batch_frames) * frame_bytes_per_ch
+        except Exception:
+            for p in (tmp_dff, tmp_dsf):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            raise
+
+    def _drain_dsf(dw: StreamingDsfWriter, chunk_dsf: str, expected_per_ch: int) -> None:
+        try:
+            written = 0
+            for ch_chunk in iter_dsf_planar_chunks(chunk_dsf):
+                if not ch_chunk:
+                    continue
+                rem = expected_per_ch - written
+                if rem <= 0:
+                    break
+                take = min(len(ch_chunk[0]), rem)
+                if take > 0:
+                    dw.write_planar([c[:take] for c in ch_chunk])
+                    written += take
+        finally:
+            if os.path.exists(chunk_dsf):
+                try:
+                    os.remove(chunk_dsf)
+                except OSError:
+                    pass
+
+    with tempfile.TemporaryDirectory(prefix="sacd_stdec_") as td, StreamingDsfWriter(target_dsf, ch, area.sample_rate) as dw:
+        batch: List[bytes] = []
+        seq = 0
+        if max_win <= 1:
+            for fbytes in _all_frames():
+                batch.append(fbytes)
+                frame_count += 1
+                if len(batch) >= chunk_frames:
+                    c_dsf, exp_b = _decode_batch(td, seq, batch)
+                    seq += 1
+                    batch.clear()
+                    _drain_dsf(dw, c_dsf, exp_b)
+            if batch:
+                c_dsf, exp_b = _decode_batch(td, seq, batch)
+                batch.clear()
+                _drain_dsf(dw, c_dsf, exp_b)
+        else:
+            in_flight: List[object] = []
+            with ThreadPoolExecutor(max_workers=max_win) as pool:
+                try:
+                    for fbytes in _all_frames():
+                        batch.append(fbytes)
+                        frame_count += 1
+                        if len(batch) >= chunk_frames:
+                            in_flight.append(pool.submit(_decode_batch, td, seq, list(batch)))
+                            seq += 1
+                            batch.clear()
+                            while len(in_flight) >= max_win:
+                                fut = in_flight.pop(0)
+                                c_dsf, exp_b = fut.result()  # type: ignore[union-attr]
+                                _drain_dsf(dw, c_dsf, exp_b)
+                    if batch:
+                        in_flight.append(pool.submit(_decode_batch, td, seq, list(batch)))
+                        batch.clear()
+                    while in_flight:
+                        fut = in_flight.pop(0)
+                        c_dsf, exp_b = fut.result()  # type: ignore[union-attr]
+                        _drain_dsf(dw, c_dsf, exp_b)
+                finally:
+                    for fut in in_flight:
+                        try:
+                            if fut.done() and not fut.exception():  # type: ignore[union-attr]
+                                c_dsf, _ = fut.result()  # type: ignore[union-attr]
+                                if os.path.exists(c_dsf):
+                                    os.remove(c_dsf)
+                        except Exception:
+                            pass
+
+    _append_id3_to_dsf(target_dsf, id3)
+    return frame_count, True
+
+
 def scan_sacd_track_loudness(
     disc: SacdDiscInfo,
     area: SacdAreaInfo,
@@ -754,13 +897,10 @@ def scan_sacd_track_loudness(
     deemphasis: bool = False,
     include_dr: bool = True,
 ) -> LoudnessInfo:
-    """Decode one SACD track to a temporary DSF and scan LUFS + True Peak + DR14 via FFmpeg."""
+    """Stream one SACD track to a temporary DSF and scan LUFS + True Peak + DR14 via FFmpeg."""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         raise FileNotFoundError("ffmpeg not found (required for loudness / true-peak scanning).")
-    frames, is_dst = _extract_raw_frames(disc, track.start_lsn, track.length_lsn)
-    if not frames:
-        raise ValueError(f"No audio frames found for track {track.index} ({track.title}).")
     af_prefix = _build_pcm_af_filter(
         0.0,
         pcm_lpf_hz,
@@ -774,7 +914,9 @@ def scan_sacd_track_loudness(
     )
     with tempfile.TemporaryDirectory(prefix="sacd_lufs_") as tmp:
         tmp_dsf = os.path.join(tmp, "scan.dsf")
-        _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, b"")
+        fcnt, _is_dst = _stream_iso_track_to_dsf(disc, area, track, tmp_dsf, b"", workers=1)
+        if fcnt == 0:
+            raise ValueError(f"No audio frames found for track {track.index} ({track.title}).")
         return scan_audio_loudness(tmp_dsf, af_prefix=af_prefix, ffmpeg_path=ffmpeg, include_dr=include_dr)
 
 
@@ -867,9 +1009,11 @@ def extract_sacd_track(
     )
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-    frames, is_dst = _extract_raw_frames(disc, track.start_lsn, track.length_lsn)
-    if not frames:
+    # Peek first frame to confirm track has audio and detect DST vs Plain DSD
+    first_probe = next(_iter_raw_frames(disc, track.start_lsn, track.length_lsn), None)
+    if first_probe is None:
         raise ValueError(f"No audio frames found for track {track.index} ({track.title}).")
+    _first_f, is_dst = first_probe
 
     resolved_cover = cover_path if (cover_path and os.path.isfile(cover_path)) else find_cover_art_near(disc.iso_path)
     id3 = _build_id3v2(
@@ -889,12 +1033,14 @@ def extract_sacd_track(
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
     if fmt == "dsf":
-        _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, out_path, id3)
+        _stream_iso_track_to_dsf(disc, area, track, out_path, id3, workers=0)
     elif fmt == "dff":
         if not is_dst:
+            frames, _ = _extract_raw_frames(disc, track.start_lsn, track.length_lsn)
             _write_dff(frames, area.channels, area.sample_rate, out_path, is_dst=False, title=track.title, artist=track.performer)
         else:
             cladst = _find_cladst()
+            frames, _ = _extract_raw_frames(disc, track.start_lsn, track.length_lsn)
             with tempfile.TemporaryDirectory(prefix="sacd_ext_") as tmp:
                 tmp_dst_dff = os.path.join(tmp, "dst.dff")
                 _write_dff(frames, area.channels, area.sample_rate, tmp_dst_dff, is_dst=True)
@@ -912,7 +1058,7 @@ def extract_sacd_track(
             raise FileNotFoundError("wavpack not found (required for WavPack .wv output).")
         with tempfile.TemporaryDirectory(prefix="sacd_wv_out_") as tmp:
             tmp_dsf = os.path.join(tmp, "track.dsf")
-            _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, id3)
+            _stream_iso_track_to_dsf(disc, area, track, tmp_dsf, id3, workers=0)
             wv_tags = [
                 "-w", f"Title={track.title}",
                 "-w", f"Artist={track.performer or disc.album_artist}",
@@ -943,7 +1089,7 @@ def extract_sacd_track(
             raise FileNotFoundError("ffmpeg not found (required for PCM output).")
         with tempfile.TemporaryDirectory(prefix="sacd_pcm_") as tmp:
             tmp_dsf = os.path.join(tmp, "track.dsf")
-            _produce_dsf_from_frames(frames, is_dst, area.channels, area.sample_rate, tmp_dsf, id3)
+            _stream_iso_track_to_dsf(disc, area, track, tmp_dsf, id3, workers=0)
 
             eff_gain_db = pcm_gain_db
             lim_mode = (limiter_mode or "off").lower()
@@ -1624,6 +1770,26 @@ def compute_file_dsd_fingerprint(path: str) -> Dict[str, object]:
         if not disc.areas:
             raise ValueError(f"No audio areas found in '{os.path.basename(path)}'.")
         area = disc.areas[0]
+        if not area.is_dst:
+            ch = area.channels
+            sha_h = hashlib.sha256()
+            md5_h = hashlib.md5()
+            audio_bytes = 0
+            for trk in area.tracks:
+                for fbytes, _t_dst in _iter_raw_frames(disc, trk.start_lsn, trk.length_lsn):
+                    usable = (len(fbytes) // ch) * ch
+                    if usable > 0:
+                        sl = fbytes[:usable]
+                        sha_h.update(sl)
+                        md5_h.update(sl)
+                        audio_bytes += usable
+            return {
+                "sha256": sha_h.hexdigest(),
+                "md5": md5_h.hexdigest(),
+                "channels": ch,
+                "sample_rate": area.sample_rate,
+                "audio_bytes": audio_bytes,
+            }
         all_frames: List[bytes] = []
         is_dst = area.is_dst
         for trk in area.tracks:

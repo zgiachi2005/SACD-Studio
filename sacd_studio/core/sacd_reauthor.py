@@ -8,12 +8,16 @@ SACD ISO Shrink & Re-authoring Engine (Streaming / Bounded-RAM).
   so peak RAM stays strictly bounded (<150 MB even for 4.7 GB dual-area SACD ISOs).
 """
 
+import ctypes
 import gc
 import os
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Iterator, List, Optional
+
+from sacd_studio.dsp.sdm_native import load_sdm_library
 
 from sacd_studio.core.dsd_reader import DsdTrack, iter_dsf_planar_chunks
 from sacd_studio.core.dst_encoder import (
@@ -189,6 +193,26 @@ def _stream_repack_area(
                 for fbytes, _fdst in frame_iter:
                     yield fbytes
 
+            _sdm_dll = load_sdm_library()
+            _has_deint = bool(_sdm_dll is not None and hasattr(_sdm_dll, "sdm_deinterleave_bytes"))
+
+            def _deinterleave_frame(fbytes: bytes) -> List[bytes]:
+                usable = (len(fbytes) // ch) * ch
+                if usable == 0:
+                    return [b""] * ch
+                per_ch = usable // ch
+                if _has_deint:
+                    out_bufs = [(ctypes.c_uint8 * per_ch)() for _ in range(ch)]
+                    out_ptrs = (ctypes.POINTER(ctypes.c_uint8) * ch)(*out_bufs)
+                    _sdm_dll.sdm_deinterleave_bytes(
+                        ctypes.cast(fbytes, ctypes.POINTER(ctypes.c_uint8)),
+                        ch,
+                        per_ch,
+                        out_ptrs,
+                    )
+                    return [bytes(b) for b in out_bufs]
+                return [fbytes[c:usable:ch] for c in range(ch)]
+
             if src_is_dst and use_dst:
                 # Zero-copy DST passthrough streaming
                 def _iter_pass_dst() -> Iterator[bytes]:
@@ -216,9 +240,9 @@ def _stream_repack_area(
                     for fbytes in _all_frames():
                         if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
                             raise BuildCancelledError("Re-authoring cancelled by user.")
-                        usable = (len(fbytes) // ch) * ch
+                        planes = _deinterleave_frame(fbytes)
                         for c in range(ch):
-                            bufs[c].extend(fbytes[c:usable:ch])
+                            bufs[c].extend(planes[c])
                         done_frames += 1
                         if min(len(b) for b in bufs) >= DST_CHUNK_BYTES_PER_CH:
                             chunk = [bytes(bufs[c][:DST_CHUNK_BYTES_PER_CH]) for c in range(ch)]
@@ -256,28 +280,123 @@ def _stream_repack_area(
                 )
 
             elif src_is_dst and (not use_dst):
-                # DST -> Plain DSD streaming in bounded 1,024-frame chunks (~13.65 s)
+                # DST -> Plain DSD streaming in bounded parallel 1,024-frame chunks (~13.65 s each)
                 writer = _StreamingPlainDsdSectorWriter(out_f, ch, area.is_multichannel, cur_frame)
                 batch: List[bytes] = []
                 done_frames = 0
-                for fbytes in _all_frames():
-                    if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
-                        raise BuildCancelledError("Re-authoring cancelled by user.")
-                    batch.append(fbytes)
-                    done_frames += 1
-                    if len(batch) >= _DST_DECODE_CHUNK_FRAMES:
+                max_dec_win = max(1, min(8, int(workers) if workers else 1))
+                if max_dec_win <= 1:
+                    for fbytes in _all_frames():
+                        if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
+                            raise BuildCancelledError("Re-authoring cancelled by user.")
+                        batch.append(fbytes)
+                        done_frames += 1
+                        if len(batch) >= _DST_DECODE_CHUNK_FRAMES:
+                            _decode_dst_chunk_to_plain_writer(batch, writer, area, trk, tmp_dir)
+                            batch.clear()
+                            if progress_cb:
+                                frac = min(0.99, done_frames / est_frames)
+                                progress_cb(
+                                    step_offset + idx + frac,
+                                    total_steps,
+                                    f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(frac * 100)}%)",
+                                )
+                    if batch:
                         _decode_dst_chunk_to_plain_writer(batch, writer, area, trk, tmp_dir)
                         batch.clear()
-                        if progress_cb:
-                            frac = min(0.99, done_frames / est_frames)
-                            progress_cb(
-                                step_offset + idx + frac,
-                                total_steps,
-                                f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(frac * 100)}%)",
+                else:
+                    cladst = _find_cladst()
+                    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+                    def _dec_one(seq_i: int, dst_batch: List[bytes]):
+                        t_dff = os.path.join(tmp_dir, f"rd_{seq_i}.dff")
+                        t_dsf = os.path.join(tmp_dir, f"rd_{seq_i}.dsf")
+                        try:
+                            _write_dff(dst_batch, ch, area.sample_rate, t_dff, is_dst=True)
+                            res = subprocess.run(
+                                [cladst, "-d", "-f", t_dff, t_dsf],
+                                capture_output=True,
+                                text=True,
+                                creationflags=creation_flags,
                             )
-                if batch:
-                    _decode_dst_chunk_to_plain_writer(batch, writer, area, trk, tmp_dir)
-                    batch.clear()
+                            try:
+                                os.remove(t_dff)
+                            except OSError:
+                                pass
+                            if res.returncode != 0 or not os.path.isfile(t_dsf):
+                                raise RuntimeError(f"DST decode failed for '{trk.title}': {(res.stderr or res.stdout).strip()}")
+                            return t_dsf, len(dst_batch) * DSD_FRAME_BYTES_PER_CH
+                        except Exception:
+                            for p in (t_dff, t_dsf):
+                                if os.path.exists(p):
+                                    try:
+                                        os.remove(p)
+                                    except OSError:
+                                        pass
+                            raise
+
+                    def _drain_dsf_chunk(c_dsf: str, expected_bytes: int, d_frac: float) -> None:
+                        try:
+                            written_b = 0
+                            for ch_chunk in iter_dsf_planar_chunks(c_dsf):
+                                if not ch_chunk:
+                                    continue
+                                rem_b = expected_bytes - written_b
+                                if rem_b <= 0:
+                                    break
+                                take_b = min(len(ch_chunk[0]), rem_b)
+                                if take_b > 0:
+                                    writer.write_planar([c[:take_b] for c in ch_chunk])
+                                    written_b += take_b
+                        finally:
+                            if os.path.exists(c_dsf):
+                                try:
+                                    os.remove(c_dsf)
+                                except OSError:
+                                    pass
+                        if progress_cb:
+                            progress_cb(
+                                step_offset + idx + min(0.99, d_frac),
+                                total_steps,
+                                f"{verb} {area.name} track {idx + 1}/{n_tracks}: {trk.title} ({int(d_frac * 100)}%)",
+                            )
+
+                    in_flight = []
+                    seq = 0
+                    with ThreadPoolExecutor(max_workers=max_dec_win) as pool:
+                        try:
+                            for fbytes in _all_frames():
+                                if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
+                                    raise BuildCancelledError("Re-authoring cancelled by user.")
+                                batch.append(fbytes)
+                                done_frames += 1
+                                if len(batch) >= _DST_DECODE_CHUNK_FRAMES:
+                                    d_frac = min(0.99, done_frames / est_frames)
+                                    in_flight.append((pool.submit(_dec_one, seq, list(batch)), d_frac))
+                                    seq += 1
+                                    batch.clear()
+                                    while len(in_flight) >= max_dec_win:
+                                        fut, fr = in_flight.pop(0)
+                                        c_dsf, exp_b = fut.result()
+                                        _drain_dsf_chunk(c_dsf, exp_b, fr)
+                            if batch:
+                                in_flight.append((pool.submit(_dec_one, seq, list(batch)), 0.99))
+                                batch.clear()
+                            while in_flight:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise BuildCancelledError("Re-authoring cancelled by user.")
+                                fut, fr = in_flight.pop(0)
+                                c_dsf, exp_b = fut.result()
+                                _drain_dsf_chunk(c_dsf, exp_b, fr)
+                        finally:
+                            for fut, _fr in in_flight:
+                                try:
+                                    if fut.done() and not fut.exception():
+                                        p, _ = fut.result()
+                                        if os.path.exists(p):
+                                            os.remove(p)
+                                except Exception:
+                                    pass
                 slen, fcnt, _carry = writer.finish(keep_carry=False)
 
             else:
@@ -287,8 +406,7 @@ def _stream_repack_area(
                 for fbytes in _all_frames():
                     if cancel_event is not None and (done_frames & 63) == 0 and cancel_event.is_set():
                         raise BuildCancelledError("Re-authoring cancelled by user.")
-                    usable = (len(fbytes) // ch) * ch
-                    writer.write_planar([fbytes[c:usable:ch] for c in range(ch)])
+                    writer.write_planar(_deinterleave_frame(fbytes))
                     done_frames += 1
                     if progress_cb and (done_frames & 127) == 0:
                         frac = min(0.99, done_frames / est_frames)

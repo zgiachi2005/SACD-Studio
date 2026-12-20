@@ -1546,6 +1546,26 @@ class _StreamingPlainDsdSectorWriter:
     def _write_unit(self, ch_slice: List[bytes]) -> None:
         base_idx = self.start_frame_idx + self.frames_written
         if not self.is_multichannel:
+            dll = load_sdm_library()
+            if (
+                dll is not None
+                and hasattr(dll, "sdm_pack_stereo_3_in_14")
+                and self.channels == 2
+                and len(ch_slice[0]) >= 3 * DSD_FRAME_BYTES_PER_CH
+                and len(ch_slice[1]) >= 3 * DSD_FRAME_BYTES_PER_CH
+            ):
+                out_14 = (ctypes.c_uint8 * (14 * SECTOR_SIZE))()
+                dll.sdm_pack_stereo_3_in_14(
+                    ctypes.cast(ch_slice[0], ctypes.POINTER(ctypes.c_uint8)),
+                    ctypes.cast(ch_slice[1], ctypes.POINTER(ctypes.c_uint8)),
+                    base_idx,
+                    out_14,
+                )
+                self.out_f.write(out_14)
+                self.sectors_written += 14
+                self.frames_written += 3
+                return
+
             f0 = self._interleave_one(ch_slice, 0)
             f1 = self._interleave_one(ch_slice, 1)
             f2 = self._interleave_one(ch_slice, 2)
@@ -2377,49 +2397,87 @@ def _stream_area_to_iso(
                 slen, fcnt, carry_ch = writer.finish(keep_carry=keep_next)
                 _record_meta(slen, fcnt, pregap_frames)
             elif use_dst and (_can_stream_pcm(trk) or _can_stream_plain_dsd64(trk, trk_gain, trk_deemph)):
-                with tempfile.TemporaryDirectory(prefix="sacd_sdst_") as tmp_dir:
-                    def _iter_streamed_dst_frames() -> Iterator[bytes]:
-                        nonlocal pcm_sdm_states, carry_ch
-                        bufs = [bytearray() for _ in range(out_channels)]
-                        if pregap_frames > 0:
-                            sil = b"\x69" * (pregap_frames * DSD_FRAME_BYTES_PER_CH)
-                            for c in range(out_channels):
-                                bufs[c].extend(sil)
-                            carry_ch = None
-                        elif carry_ch is not None and len(carry_ch) == out_channels:
-                            for c in range(out_channels):
-                                bufs[c].extend(carry_ch[c])
-                            carry_ch = None
+                def _iter_stream_plain_chunks():
+                    nonlocal pcm_sdm_states, carry_ch
+                    bufs = [bytearray() for _ in range(out_channels)]
+                    if pregap_frames > 0:
+                        sil = b"\x69" * (pregap_frames * DSD_FRAME_BYTES_PER_CH)
+                        for c in range(out_channels):
+                            bufs[c].extend(sil)
+                        carry_ch = None
+                    elif carry_ch is not None and len(carry_ch) == out_channels:
+                        for c in range(out_channels):
+                            bufs[c].extend(carry_ch[c])
+                        carry_ch = None
 
-                        def _drain_full_chunks() -> Iterator[bytes]:
-                            while min(len(b) for b in bufs) >= DST_CHUNK_BYTES_PER_CH:
-                                chunk = [bytes(bufs[c][:DST_CHUNK_BYTES_PER_CH]) for c in range(out_channels)]
-                                for c in range(out_channels):
-                                    del bufs[c][:DST_CHUNK_BYTES_PER_CH]
-                                yield from encode_planar_chunk_to_dst_frames(
-                                    chunk,
-                                    sample_rate=2822400,
-                                    title=trk.title,
-                                    tmp_dir=tmp_dir,
-                                )
-                                del chunk
+                    def _drain_ready(cur_frac: float):
+                        while min(len(b) for b in bufs) >= DST_CHUNK_BYTES_PER_CH:
+                            chunk = [bytes(bufs[c][:DST_CHUNK_BYTES_PER_CH]) for c in range(out_channels)]
+                            for c in range(out_channels):
+                                del bufs[c][:DST_CHUNK_BYTES_PER_CH]
+                            yield chunk, cur_frac
 
-                        if _can_stream_pcm(trk):
-                            est_pcm_frames = max(1, int(round(max(0.1, trk.duration_seconds) * 352800)))
-                            done_pcm_frames = 0
-                            use_sliced = bool(eff_workers > 1 and trk.duration_seconds >= 12.0)
-                            if use_sliced:
-                                pcm_sdm_states = None
-                                for dsd_chunk, nf in iter_pcm_modulated_dsd_chunks(
+                    if _can_stream_pcm(trk):
+                        est_pcm_frames = max(1, int(round(max(0.1, trk.duration_seconds) * 352800)))
+                        done_pcm_frames = 0
+                        use_sliced = bool(eff_workers > 1 and trk.duration_seconds >= 12.0)
+                        if use_sliced:
+                            pcm_sdm_states = None
+                            for dsd_chunk, nf in iter_pcm_modulated_dsd_chunks(
+                                trk.source_path,
+                                src_channels,
+                                out_channels,
+                                start_sec=trk.start_sec,
+                                end_sec=trk.end_sec,
+                                sdm_order=sdm_order,
+                                sdm_dither=sdm_dither,
+                                dsd_preset=dsd_preset,
+                                custom_profile=custom_profile,
+                                downmix_stereo=force_downmix_stereo,
+                                dc_block=dc_block,
+                                phase_invert=phase_invert,
+                                channel_map=channel_map,
+                                hdcd_mode=hdcd_mode,
+                                deemphasis=trk_deemph,
+                                gain_db=trk_gain,
+                                pre_sdm_limiter=pre_sdm_limiter,
+                                chunk_sec=4.0,
+                                workers=0 if workers == 0 else eff_workers,
+                                cancel_event=cancel_event,
+                            ):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise BuildCancelledError("Build cancelled by user.")
+                                mlen = min(len(c) for c in dsd_chunk)
+                                if mlen > 0:
+                                    for c in range(out_channels):
+                                        bufs[c].extend(dsd_chunk[c][:mlen])
+                                del dsd_chunk
+                                done_pcm_frames += nf
+                                frac = min(0.98, done_pcm_frames / est_pcm_frames)
+                                yield from _drain_ready(frac)
+                                if progress_cb:
+                                    progress_cb(
+                                        step_offset + idx + frac,
+                                        total_steps,
+                                        f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title} ({int(frac * 100)}%)",
+                                    )
+                        else:
+                            mod = StreamingDsdModulator(
+                                channels=out_channels,
+                                sdm_order=sdm_order,
+                                sdm_dither=sdm_dither,
+                                dsd_preset=dsd_preset,
+                                sdm_states=pcm_sdm_states if gapless else None,
+                                custom_profile=custom_profile,
+                                workers=eff_workers,
+                            )
+                            try:
+                                for pcm_chunk, is_last in iter_pcm_float32_chunks(
                                     trk.source_path,
                                     src_channels,
-                                    out_channels,
                                     start_sec=trk.start_sec,
                                     end_sec=trk.end_sec,
-                                    sdm_order=sdm_order,
-                                    sdm_dither=sdm_dither,
                                     dsd_preset=dsd_preset,
-                                    custom_profile=custom_profile,
                                     downmix_stereo=force_downmix_stereo,
                                     dc_block=dc_block,
                                     phase_invert=phase_invert,
@@ -2428,140 +2486,99 @@ def _stream_area_to_iso(
                                     deemphasis=trk_deemph,
                                     gain_db=trk_gain,
                                     pre_sdm_limiter=pre_sdm_limiter,
-                                    chunk_sec=4.0,
-                                    workers=0 if workers == 0 else eff_workers,
+                                    chunk_sec=2.0,
                                     cancel_event=cancel_event,
                                 ):
                                     if cancel_event is not None and cancel_event.is_set():
                                         raise BuildCancelledError("Build cancelled by user.")
+                                    nf = pcm_chunk.shape[0]
+                                    dsd_chunk = mod.process_chunk(pcm_chunk, is_last=is_last)
+                                    del pcm_chunk
                                     mlen = min(len(c) for c in dsd_chunk)
                                     if mlen > 0:
                                         for c in range(out_channels):
                                             bufs[c].extend(dsd_chunk[c][:mlen])
                                     del dsd_chunk
-                                    yield from _drain_full_chunks()
                                     done_pcm_frames += nf
-                                    if progress_cb:
-                                        frac = min(0.98, done_pcm_frames / est_pcm_frames)
+                                    frac = min(0.98, done_pcm_frames / est_pcm_frames)
+                                    yield from _drain_ready(frac)
+                                    if progress_cb and not is_last:
                                         progress_cb(
                                             step_offset + idx + frac,
                                             total_steps,
                                             f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title} ({int(frac * 100)}%)",
                                         )
-                            else:
-                                mod = StreamingDsdModulator(
-                                    channels=out_channels,
-                                    sdm_order=sdm_order,
-                                    sdm_dither=sdm_dither,
-                                    dsd_preset=dsd_preset,
-                                    sdm_states=pcm_sdm_states if gapless else None,
-                                    custom_profile=custom_profile,
-                                    workers=eff_workers,
+                                pcm_sdm_states = mod.sdm_states if gapless else None
+                            finally:
+                                mod.close()
+                    else:
+                        pcm_sdm_states = None
+                        ext = os.path.splitext(trk.source_path)[1].lower()
+                        it = (
+                            iter_dsf_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                            if ext == ".dsf"
+                            else iter_dff_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
+                        )
+                        est_dsd_bytes = max(1, int(round(max(0.1, trk.duration_seconds) * 352800)))
+                        done_dsd_bytes = 0
+                        for ch_chunk in it:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise BuildCancelledError("Build cancelled by user.")
+                            mlen = min(len(c) for c in ch_chunk)
+                            if mlen > 0:
+                                for c in range(out_channels):
+                                    bufs[c].extend(ch_chunk[c][:mlen])
+                                done_dsd_bytes += mlen
+                            del ch_chunk
+                            frac = min(0.98, done_dsd_bytes / est_dsd_bytes)
+                            yield from _drain_ready(frac)
+                            if progress_cb:
+                                progress_cb(
+                                    step_offset + idx + frac,
+                                    total_steps,
+                                    f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title} ({int(frac * 100)}%)",
                                 )
-                                try:
-                                    for pcm_chunk, is_last in iter_pcm_float32_chunks(
-                                        trk.source_path,
-                                        src_channels,
-                                        start_sec=trk.start_sec,
-                                        end_sec=trk.end_sec,
-                                        dsd_preset=dsd_preset,
-                                        downmix_stereo=force_downmix_stereo,
-                                        dc_block=dc_block,
-                                        phase_invert=phase_invert,
-                                        channel_map=channel_map,
-                                        hdcd_mode=hdcd_mode,
-                                        deemphasis=trk_deemph,
-                                        gain_db=trk_gain,
-                                        pre_sdm_limiter=pre_sdm_limiter,
-                                        chunk_sec=2.0,
-                                        cancel_event=cancel_event,
-                                    ):
-                                        if cancel_event is not None and cancel_event.is_set():
-                                            raise BuildCancelledError("Build cancelled by user.")
-                                        nf = pcm_chunk.shape[0]
-                                        dsd_chunk = mod.process_chunk(pcm_chunk, is_last=is_last)
-                                        del pcm_chunk
-                                        mlen = min(len(c) for c in dsd_chunk)
-                                        if mlen > 0:
-                                            for c in range(out_channels):
-                                                bufs[c].extend(dsd_chunk[c][:mlen])
-                                        del dsd_chunk
-                                        yield from _drain_full_chunks()
-                                        done_pcm_frames += nf
-                                        if progress_cb and not is_last:
-                                            frac = min(0.98, done_pcm_frames / est_pcm_frames)
-                                            progress_cb(
-                                                step_offset + idx + frac,
-                                                total_steps,
-                                                f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title} ({int(frac * 100)}%)",
-                                            )
-                                    pcm_sdm_states = mod.sdm_states if gapless else None
-                                finally:
-                                    mod.close()
-                        else:
-                            pcm_sdm_states = None
-                            ext = os.path.splitext(trk.source_path)[1].lower()
-                            it = (
-                                iter_dsf_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
-                                if ext == ".dsf"
-                                else iter_dff_planar_chunks(trk.source_path, trk.start_sec, trk.end_sec)
-                            )
-                            est_dsd_bytes = max(1, int(round(max(0.1, trk.duration_seconds) * 352800)))
-                            done_dsd_bytes = 0
-                            for ch_chunk in it:
-                                if cancel_event is not None and cancel_event.is_set():
-                                    raise BuildCancelledError("Build cancelled by user.")
-                                mlen = min(len(c) for c in ch_chunk)
-                                if mlen > 0:
-                                    for c in range(out_channels):
-                                        bufs[c].extend(ch_chunk[c][:mlen])
-                                    done_dsd_bytes += mlen
-                                del ch_chunk
-                                yield from _drain_full_chunks()
-                                if progress_cb:
-                                    frac = min(0.98, done_dsd_bytes / est_dsd_bytes)
-                                    progress_cb(
-                                        step_offset + idx + frac,
-                                        total_steps,
-                                        f"{mode_label} {area_label} track {idx + 1}/{len(tracks)}: {trk.title} ({int(frac * 100)}%)",
-                                    )
 
-                        # Flush final remainder aligned to DST frame unit size (4704 B/ch)
-                        rem = min(len(b) for b in bufs)
-                        aligned = (rem // unit_bytes) * unit_bytes
-                        if aligned > 0:
-                            tail = [bytes(bufs[c][:aligned]) for c in range(out_channels)]
-                            for c in range(out_channels):
-                                del bufs[c][:aligned]
-                            yield from encode_planar_chunk_to_dst_frames(
-                                tail,
-                                sample_rate=2822400,
-                                title=trk.title,
-                                tmp_dir=tmp_dir,
-                            )
-                            del tail
-                        leftover = min(len(b) for b in bufs)
-                        if leftover > 0:
-                            if keep_next:
-                                carry_ch = [bytes(bufs[c][:leftover]) for c in range(out_channels)]
-                            else:
-                                tail = [bytes(bufs[c][:leftover]) for c in range(out_channels)]
-                                yield from encode_planar_chunk_to_dst_frames(
-                                    tail,
-                                    sample_rate=2822400,
-                                    title=trk.title,
-                                    tmp_dir=tmp_dir,
-                                )
-                                carry_ch = None
+                    # Flush final remainder aligned to DST frame unit size (4704 B/ch)
+                    rem = min(len(b) for b in bufs)
+                    aligned = (rem // unit_bytes) * unit_bytes
+                    if aligned > 0:
+                        tail = [bytes(bufs[c][:aligned]) for c in range(out_channels)]
+                        for c in range(out_channels):
+                            del bufs[c][:aligned]
+                        yield tail, 0.99
+                    leftover = min(len(b) for b in bufs)
+                    if leftover > 0:
+                        if keep_next:
+                            carry_ch = [bytes(bufs[c][:leftover]) for c in range(out_channels)]
                         else:
+                            tail = [bytes(bufs[c][:leftover]) for c in range(out_channels)]
+                            yield tail, 0.99
                             carry_ch = None
+                    else:
+                        carry_ch = None
 
-                    slen, fcnt = _pack_and_write_dst_frames_streaming(
-                        out_f,
-                        _iter_streamed_dst_frames(),
-                        out_channels,
-                        cur_frame,
-                    )
+                def _on_single_dst_prog(frac: float, _i: int = idx, _t: str = trk.title) -> None:
+                    if progress_cb:
+                        progress_cb(
+                            step_offset + _i + min(0.99, frac),
+                            total_steps,
+                            f"{mode_label} {area_label} track {_i + 1}/{len(tracks)}: {_t} ({int(frac * 100)}%)",
+                        )
+
+                slen, fcnt = _pack_and_write_dst_frames_streaming(
+                    out_f,
+                    encode_planar_chunks_to_dst_frames_parallel(
+                        _iter_stream_plain_chunks(),
+                        sample_rate=2822400,
+                        title=trk.title,
+                        workers=eff_workers,
+                        progress_cb=_on_single_dst_prog,
+                        cancel_event=cancel_event,
+                    ),
+                    out_channels,
+                    cur_frame,
+                )
                 _record_meta(slen, fcnt, pregap_frames)
             else:
                 kind, payload = _prepare_fallback_track(idx, trk, trk_gain, trk_deemph, pregap_frames)

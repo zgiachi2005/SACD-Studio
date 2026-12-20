@@ -7,12 +7,17 @@ SACD In-Place ISO Metadata Editor & 2,064-byte -> 2,048-byte Clean ISO Converter
   clean 2,048-byte Scarlet Book ISOs losslessly at disk speed.
 """
 
+import ctypes
 import os
+import queue
 import shutil
 import struct
+import threading
 from typing import Dict, List, Optional
 
 import numpy as np
+
+from sacd_studio.dsp.sdm_native import load_sdm_library
 
 from sacd_studio.core.sacd_builder import (
     BuildCancelledError,
@@ -268,10 +273,12 @@ def convert_2064_to_2048_iso(
     out_iso_path: str,
     progress_cb=None,
     cancel_event=None,
+    verify_edc: bool = False,
 ) -> Dict[str, int]:
     """
     Strip 12-byte sector headers and 4-byte EDC from a raw 2,064-byte/sector SACD ISO
     to produce a clean 2,048-byte/sector Scarlet Book ISO losslessly.
+    Uses overlapped async read prefetch and native C single-pass stripping + optional EDC verification.
     """
     if not os.path.isfile(src_iso_path):
         raise FileNotFoundError(f"ISO not found: {src_iso_path}")
@@ -290,36 +297,95 @@ def convert_2064_to_2048_iso(
     chunk_sectors = 4096
     chunk_bytes = chunk_sectors * 2064
     sectors_done = 0
+    edc_errors = 0
+    dll = load_sdm_library()
+    has_c_strip = bool(dll is not None and hasattr(dll, "dvd_strip_2064_to_2048_verify"))
+    want_verify = 1 if verify_edc else 0
 
     os.makedirs(os.path.dirname(os.path.abspath(out_iso_path)), exist_ok=True)
+    read_q: "queue.Queue[object]" = queue.Queue(maxsize=3)
+    stop_flag = threading.Event()
+    reader_err: List[Exception] = []
+    _EOF = object()
+
+    def _prefetch_reader() -> None:
+        try:
+            with open(src_iso_path, "rb") as src:
+                while not stop_flag.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    raw = src.read(chunk_bytes)
+                    if not raw:
+                        break
+                    while not stop_flag.is_set():
+                        try:
+                            read_q.put(raw, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+        except Exception as exc:
+            reader_err.append(exc)
+        finally:
+            while True:
+                try:
+                    read_q.put(_EOF, timeout=0.1)
+                    break
+                except queue.Full:
+                    if stop_flag.is_set():
+                        break
+
+    reader_t = threading.Thread(target=_prefetch_reader, daemon=True)
+    reader_t.start()
+    out_buf = (ctypes.c_uint8 * (chunk_sectors * 2048))() if has_c_strip else None
+
     try:
-        with open(src_iso_path, "rb") as src, open(out_iso_path, "wb") as dst:
+        with open(out_iso_path, "wb") as dst:
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise BuildCancelledError("2064B -> 2048B conversion cancelled by user.")
-                raw = src.read(chunk_bytes)
-                if not raw:
+                item = read_q.get()
+                if item is _EOF:
                     break
+                raw = item  # type: ignore[assignment]
                 n_sec = len(raw) // 2064
                 if n_sec == 0:
                     break
-                arr = np.frombuffer(raw[: n_sec * 2064], dtype=np.uint8).reshape(n_sec, 2064)
-                dst.write(np.ascontiguousarray(arr[:, 12:2060]).tobytes())
+                if has_c_strip and out_buf is not None:
+                    src_ptr = ctypes.cast(raw, ctypes.POINTER(ctypes.c_uint8))
+                    errs = dll.dvd_strip_2064_to_2048_verify(src_ptr, out_buf, n_sec, want_verify)
+                    edc_errors += int(errs)
+                    dst.write(memoryview(out_buf)[: n_sec * 2048])
+                else:
+                    arr = np.frombuffer(raw[: n_sec * 2064], dtype=np.uint8).reshape(n_sec, 2064)
+                    if want_verify:
+                        mv_raw = memoryview(raw)
+                        for s_i in range(n_sec):
+                            base = s_i * 2064
+                            if _dvd_edc(mv_raw[base : base + 2060].tobytes()) != mv_raw[base + 2060 : base + 2064].tobytes():
+                                edc_errors += 1
+                    dst.write(np.ascontiguousarray(arr[:, 12:2060]).tobytes())
                 sectors_done += n_sec
                 if progress_cb:
                     pct = int(min(100, sectors_done * 100 / max(1, total_sectors)))
+                    ver_tag = f" • EDC err: {edc_errors}" if want_verify else ""
                     progress_cb(
                         sectors_done,
                         max(1, total_sectors),
-                        f"Stripping 2064B headers/EDC: {sectors_done:,}/{total_sectors:,} sectors ({pct}%)",
+                        f"Stripping 2064B headers/EDC: {sectors_done:,}/{total_sectors:,} sectors ({pct}%){ver_tag}",
                     )
+        if reader_err:
+            raise reader_err[0]
     except Exception:
+        stop_flag.set()
         if os.path.isfile(out_iso_path):
             try:
                 os.remove(out_iso_path)
             except OSError:
                 pass
         raise
+    finally:
+        stop_flag.set()
+        reader_t.join(timeout=2.0)
 
     # Copy adjacent cover art if present
     from sacd_studio.core.sacd_extractor import find_cover_art_near
@@ -339,4 +405,5 @@ def convert_2064_to_2048_iso(
         "src_size": src_size,
         "out_size": out_size,
         "saved_bytes": src_size - out_size,
+        "edc_errors": edc_errors,
     }

@@ -715,4 +715,115 @@ def test_7_v154_simd_fused_sdm_interleave_and_io():
         assert got == [f"sub_{i}.dsf".encode("ascii") for i in range(5)]
 
 
+def test_8_v155_packer_stripper_streaming_and_ui_pct():
+    """Verify v1.55 C stereo 3-in-14 packer parity, 2064B strip+verify, streaming fingerprint/extract, UI %, and CI."""
+    import ctypes
+    from sacd_studio.core.sacd_builder import (
+        DSD_FRAME_BYTES_PER_CH,
+        SECTOR_SIZE,
+        _frames_to_msf,
+        _make_audio_sector,
+    )
+    from sacd_studio.core.sacd_editor import _dvd_edc, convert_2064_to_2048_iso
+    from sacd_studio.core.sacd_extractor import (
+        _stream_iso_track_to_dsf,
+        compute_file_dsd_fingerprint,
+        inspect_sacd_iso,
+        verify_sacd_iso,
+    )
+    from sacd_studio.dsp.sdm_native import load_sdm_library
+
+    dll = load_sdm_library()
+    assert dll is not None
+
+    # 1. Native C stereo 3-in-14 sector packer byte-exact parity vs Python _make_audio_sector
+    rng = np.random.default_rng(155)
+    ch0 = rng.integers(0, 256, size=3 * DSD_FRAME_BYTES_PER_CH, dtype=np.uint8).tobytes()
+    ch1 = rng.integers(0, 256, size=3 * DSD_FRAME_BYTES_PER_CH, dtype=np.uint8).tobytes()
+    for base_idx in (0, 74, 4499, 12345):
+        out_c = (ctypes.c_uint8 * (14 * SECTOR_SIZE))()
+        dll.sdm_pack_stereo_3_in_14(
+            ctypes.cast(ch0, ctypes.POINTER(ctypes.c_uint8)),
+            ctypes.cast(ch1, ctypes.POINTER(ctypes.c_uint8)),
+            base_idx,
+            out_c,
+        )
+        frames = []
+        for fi in range(3):
+            s = fi * DSD_FRAME_BYTES_PER_CH
+            e = s + DSD_FRAME_BYTES_PER_CH
+            inter = bytearray(2 * DSD_FRAME_BYTES_PER_CH)
+            inter[0::2] = ch0[s:e]
+            inter[1::2] = ch1[s:e]
+            frames.append(bytes(inter))
+        f0, f1, f2 = frames
+        tc0, tc1, tc2 = _frames_to_msf(base_idx), _frames_to_msf(base_idx + 1), _frames_to_msf(base_idx + 2)
+        py_14 = b"".join([
+            _make_audio_sector([(True, f0[0:2016])], [tc0]),
+            _make_audio_sector([(False, f0[2016:4032])], []),
+            _make_audio_sector([(False, f0[4032:6048])], []),
+            _make_audio_sector([(False, f0[6048:8064])], []),
+            _make_audio_sector([(False, f0[8064:9408]), (True, f1[0:672])], [tc1]),
+            _make_audio_sector([(False, f1[672:2688])], []),
+            _make_audio_sector([(False, f1[2688:4704])], []),
+            _make_audio_sector([(False, f1[4704:6720])], []),
+            _make_audio_sector([(False, f1[6720:8736])], []),
+            _make_audio_sector([(False, f1[8736:9408]), (True, f2[0:1344])], [tc2]),
+            _make_audio_sector([(False, f2[1344:3360])], []),
+            _make_audio_sector([(False, f2[3360:5376])], []),
+            _make_audio_sector([(False, f2[5376:7392])], []),
+            _make_audio_sector([(False, f2[7392:9408])], []),
+        ])
+        assert bytes(out_c) == py_14
+
+    with tempfile.TemporaryDirectory(prefix="sacd_v155_") as tmp:
+        # 2. Streaming ISO extract & streaming canonical fingerprint parity
+        iso_2048 = os.path.join(tmp, "clean.iso")
+        t1 = _make_dsd_track("One", 2, frames=30, seed=101)
+        build_sacd_iso(tracks=[t1], output_iso_path=iso_2048, album_title="V155 Test")
+        disc = inspect_sacd_iso(iso_2048)
+        assert verify_sacd_iso(disc).passed
+        dsf_out = os.path.join(tmp, "one.dsf")
+        fcnt, is_dst = _stream_iso_track_to_dsf(disc, disc.areas[0], disc.areas[0].tracks[0], dsf_out)
+        assert fcnt == 30 and not is_dst
+        fp_iso = compute_file_dsd_fingerprint(iso_2048)
+        fp_dsf = compute_file_dsd_fingerprint(dsf_out)
+        assert fp_iso["sha256"] == fp_dsf["sha256"]
+
+        # 3. Single-pass 2064B -> 2048B C stripper + EDC verification
+        with open(iso_2048, "rb") as f:
+            raw_clean = f.read()
+        n_sec = len(raw_clean) // 2048
+        iso_2064 = os.path.join(tmp, "raw2064.iso")
+        iso_2064_bad = os.path.join(tmp, "raw2064_bad.iso")
+        with open(iso_2064, "wb") as f_ok, open(iso_2064_bad, "wb") as f_bad:
+            for i in range(n_sec):
+                s2060 = b"\x00" * 12 + raw_clean[i * 2048 : (i + 1) * 2048]
+                edc = _dvd_edc(s2060)
+                f_ok.write(s2060 + edc)
+                bad_edc = bytes([edc[0] ^ 0xFF]) + edc[1:] if i in (5, 20) else edc
+                f_bad.write(s2060 + bad_edc)
+
+        res_ok = convert_2064_to_2048_iso(iso_2064, os.path.join(tmp, "strip_ok.iso"), verify_edc=True)
+        assert res_ok["edc_errors"] == 0 and res_ok["sectors_converted"] == n_sec
+        res_bad = convert_2064_to_2048_iso(iso_2064_bad, os.path.join(tmp, "strip_bad.iso"), verify_edc=True)
+        assert res_bad["edc_errors"] == 2
+
+        # 4. UI live percentage formatting present in Extract, Batch, and Transcode tabs
+        with open("sacd_studio/ui/tabs/extract_tab.py", "r", encoding="utf-8") as fh:
+            assert fh.read().count('label = f"{pct}% — {msg}"') == 2
+        with open("sacd_studio/ui/tabs/batch_tab.py", "r", encoding="utf-8") as fh:
+            assert "{p}% — [Job {ji + 1}/{total_jobs}]" in fh.read()
+        with open("sacd_studio/ui/tabs/transcode_tab.py", "r", encoding="utf-8") as fh:
+            tc_src = fh.read()
+            assert "{p}% — {m}" in tc_src and "100% — Completed" in tc_src
+
+        # 5. CI workflow deduplicates branch/tag EXE builds with concurrency
+        with open(".github/workflows/build-exe.yml", "r", encoding="utf-8") as fh:
+            yml = fh.read()
+            assert "concurrency:" in yml
+            assert "startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'" in yml
+
+
+
 

@@ -162,6 +162,22 @@ def load_sdm_details() -> Tuple[Optional[ctypes.CDLL], bool, bool, bool]:
                     ctypes.c_size_t,
                     ctypes.POINTER(ctypes.POINTER(ctypes.c_uint8)),
                 ]
+            if hasattr(dll, "sdm_pack_stereo_3_in_14"):
+                dll.sdm_pack_stereo_3_in_14.restype = None
+                dll.sdm_pack_stereo_3_in_14.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_uint32,
+                    ctypes.POINTER(ctypes.c_uint8),
+                ]
+            if hasattr(dll, "dvd_strip_2064_to_2048_verify"):
+                dll.dvd_strip_2064_to_2048_verify.restype = ctypes.c_size_t
+                dll.dvd_strip_2064_to_2048_verify.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_size_t,
+                    ctypes.c_int,
+                ]
 
             _SDM_DLL = dll
             _SDM_HAS_EX = has_ex

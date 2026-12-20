@@ -819,10 +819,11 @@ class BatchTabMixin:
                 self.after(0, self._refresh_batch_tree)
 
                 def sub_prog(step, tot, msg, j_idx=idx):
-                    frac = (j_idx + (step / max(1, tot))) / max(1, total_jobs)
-                    self.after(0, lambda f=frac, m=msg: (
+                    frac = max(0.0, min(1.0, (j_idx + (float(step) / max(1.0, float(tot)))) / max(1.0, float(total_jobs))))
+                    pct = int(round(frac * 100.0))
+                    self.after(0, lambda f=frac, p=pct, m=msg, ji=j_idx: (
                         self.batch_progress.set(f),
-                        self.var_batch_status.set(f"[Job {j_idx + 1}/{total_jobs}] {m}"),
+                        self.var_batch_status.set(f"{p}% — [Job {ji + 1}/{total_jobs}] {m}"),
                     ))
 
                 try:

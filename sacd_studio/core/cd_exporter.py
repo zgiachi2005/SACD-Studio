@@ -291,27 +291,11 @@ def export_sacd_iso_to_redbook_cd(
                 raise CdExportCancelledError("Red Book CD export cancelled.")
             if progress_cb:
                 progress_cb(i, total * 2 + 1, f"Pass 1/2: Decimating {trk.title} -> 44.1 kHz...")
-            frames, src_is_dst = _extract_raw_frames(disc, trk.start_lsn, trk.length_lsn)
-            if not frames:
-                continue
+            from sacd_studio.core.sacd_extractor import _stream_iso_track_to_dsf
             tmp_dsf = os.path.join(tmp_dir, f"src_{i:03d}.dsf")
-            if src_is_dst:
-                cladst = _find_cladst()
-                tmp_dff = os.path.join(tmp_dir, f"src_{i:03d}.dff")
-                _write_dff(frames, area.channels, area.sample_rate, tmp_dff, is_dst=True)
-                res = subprocess.run(
-                    [cladst, "-d", "-f", tmp_dff, tmp_dsf],
-                    capture_output=True,
-                    text=True,
-                    creationflags=_CREATION_FLAGS,
-                )
-                if os.path.exists(tmp_dff):
-                    os.remove(tmp_dff)
-                if res.returncode != 0 or not os.path.isfile(tmp_dsf):
-                    raise RuntimeError(f"DST decode failed for '{trk.title}': {(res.stderr or res.stdout).strip()}")
-            else:
-                _write_dsf_from_interleaved_frames(frames, area.channels, area.sample_rate, tmp_dsf, b"")
-            del frames
+            fcnt, _src_is_dst = _stream_iso_track_to_dsf(disc, area, trk, tmp_dsf, b"", workers=0)
+            if fcnt == 0:
+                continue
 
             tmp_f32 = os.path.join(tmp_dir, f"pcm_{i:03d}.f32")
             n_frames, tp = _decimate_dsf_or_dff_to_temp_f32(

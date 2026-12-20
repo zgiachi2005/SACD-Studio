@@ -20,6 +20,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
@@ -803,5 +804,138 @@ EXPORT void sdm_deinterleave_bytes(
         }
     }
 }
+
+static inline void _sdm_write_pkt1(
+    uint8_t *SDM_RESTRICT sec,
+    int frame_start,
+    uint8_t m,
+    uint8_t s,
+    uint8_t f,
+    const uint8_t *SDM_RESTRICT payload,
+    uint16_t plen
+) {
+    sec[0] = (uint8_t)((1u << 5) | (frame_start ? (1u << 2) : 0u));
+    uint16_t word = (uint16_t)((frame_start ? 0x9000u : 0x1000u) | (plen & 0x7FFu));
+    sec[1] = (uint8_t)(word >> 8);
+    sec[2] = (uint8_t)(word & 0xFFu);
+    if (frame_start) {
+        sec[3] = m;
+        sec[4] = s;
+        sec[5] = f;
+        memcpy(sec + 6, payload, plen);
+    } else {
+        memcpy(sec + 3, payload, plen);
+    }
+}
+
+static inline void _sdm_write_pkt2(
+    uint8_t *SDM_RESTRICT sec,
+    const uint8_t *SDM_RESTRICT p0,
+    uint16_t p0_len,
+    const uint8_t *SDM_RESTRICT p1,
+    uint16_t p1_len,
+    uint8_t m,
+    uint8_t s,
+    uint8_t f
+) {
+    sec[0] = (uint8_t)((2u << 5) | (1u << 2));
+    uint16_t w0 = (uint16_t)(0x1000u | (p0_len & 0x7FFu));
+    uint16_t w1 = (uint16_t)(0x9000u | (p1_len & 0x7FFu));
+    sec[1] = (uint8_t)(w0 >> 8);
+    sec[2] = (uint8_t)(w0 & 0xFFu);
+    sec[3] = (uint8_t)(w1 >> 8);
+    sec[4] = (uint8_t)(w1 & 0xFFu);
+    sec[5] = m;
+    sec[6] = s;
+    sec[7] = f;
+    memcpy(sec + 8, p0, p0_len);
+    memcpy(sec + 8 + p0_len, p1, p1_len);
+}
+
+/*
+ * Native C Scarlet Book stereo 3-in-14 plain DSD64 sector packer.
+ * `ch0` and `ch1` must each contain 3 * 4704 = 14,112 planar MSB-first bytes.
+ * Writes exactly 14 * 2048 = 28,672 bytes into `out_14sec`.
+ */
+EXPORT void sdm_pack_stereo_3_in_14(
+    const uint8_t *SDM_RESTRICT ch0,
+    const uint8_t *SDM_RESTRICT ch1,
+    uint32_t base_frame_idx,
+    uint8_t *SDM_RESTRICT out_14sec
+) {
+    if (!ch0 || !ch1 || !out_14sec) {
+        return;
+    }
+    uint8_t fbuf[3 * 9408];
+    for (size_t i = 0; i < 3u * 4704u; ++i) {
+        fbuf[i * 2u] = ch0[i];
+        fbuf[i * 2u + 1u] = ch1[i];
+    }
+    const uint8_t *f0 = fbuf;
+    const uint8_t *f1 = fbuf + 9408;
+    const uint8_t *f2 = fbuf + 18816;
+
+    uint32_t idx0 = base_frame_idx;
+    uint32_t idx1 = base_frame_idx + 1u;
+    uint32_t idx2 = base_frame_idx + 2u;
+    uint8_t m0 = (uint8_t)((idx0 / 75u) / 60u), s0 = (uint8_t)((idx0 / 75u) % 60u), fr0 = (uint8_t)(idx0 % 75u);
+    uint8_t m1 = (uint8_t)((idx1 / 75u) / 60u), s1 = (uint8_t)((idx1 / 75u) % 60u), fr1 = (uint8_t)(idx1 % 75u);
+    uint8_t m2 = (uint8_t)((idx2 / 75u) / 60u), s2 = (uint8_t)((idx2 / 75u) % 60u), fr2 = (uint8_t)(idx2 % 75u);
+
+    memset(out_14sec, 0, 14u * 2048u);
+    _sdm_write_pkt1(out_14sec + 0u * 2048u, 1, m0, s0, fr0, f0 + 0, 2016);
+    _sdm_write_pkt1(out_14sec + 1u * 2048u, 0, 0, 0, 0, f0 + 2016, 2016);
+    _sdm_write_pkt1(out_14sec + 2u * 2048u, 0, 0, 0, 0, f0 + 4032, 2016);
+    _sdm_write_pkt1(out_14sec + 3u * 2048u, 0, 0, 0, 0, f0 + 6048, 2016);
+    _sdm_write_pkt2(out_14sec + 4u * 2048u, f0 + 8064, 1344, f1 + 0, 672, m1, s1, fr1);
+    _sdm_write_pkt1(out_14sec + 5u * 2048u, 0, 0, 0, 0, f1 + 672, 2016);
+    _sdm_write_pkt1(out_14sec + 6u * 2048u, 0, 0, 0, 0, f1 + 2688, 2016);
+    _sdm_write_pkt1(out_14sec + 7u * 2048u, 0, 0, 0, 0, f1 + 4704, 2016);
+    _sdm_write_pkt1(out_14sec + 8u * 2048u, 0, 0, 0, 0, f1 + 6720, 2016);
+    _sdm_write_pkt2(out_14sec + 9u * 2048u, f1 + 8736, 672, f2 + 0, 1344, m2, s2, fr2);
+    _sdm_write_pkt1(out_14sec + 10u * 2048u, 0, 0, 0, 0, f2 + 1344, 2016);
+    _sdm_write_pkt1(out_14sec + 11u * 2048u, 0, 0, 0, 0, f2 + 3360, 2016);
+    _sdm_write_pkt1(out_14sec + 12u * 2048u, 0, 0, 0, 0, f2 + 5376, 2016);
+    _sdm_write_pkt1(out_14sec + 13u * 2048u, 0, 0, 0, 0, f2 + 7392, 2016);
+}
+
+/*
+ * Single-pass 2,064B -> 2,048B raw SACD sector header/EDC stripper with optional EDC verification.
+ * Returns number of EDC mismatch errors (always 0 when verify_edc == 0).
+ */
+EXPORT size_t dvd_strip_2064_to_2048_verify(
+    const uint8_t *SDM_RESTRICT src,
+    uint8_t *SDM_RESTRICT dst,
+    size_t n_sectors,
+    int verify_edc
+) {
+    if (!src || !dst || n_sectors == 0) {
+        return 0;
+    }
+    if (verify_edc) {
+        _init_edc_table();
+    }
+    size_t errors = 0;
+    for (size_t s = 0; s < n_sectors; ++s) {
+        const uint8_t *SDM_RESTRICT sec = src + s * 2064u;
+        if (verify_edc) {
+            uint32_t crc = 0;
+            for (size_t i = 0; i < 2060u; ++i) {
+                crc = (crc << 8) ^ _edc_table[((crc >> 24) ^ sec[i]) & 0xFFu];
+            }
+            uint32_t stored =
+                ((uint32_t)sec[2060] << 24)
+                | ((uint32_t)sec[2061] << 16)
+                | ((uint32_t)sec[2062] << 8)
+                | ((uint32_t)sec[2063]);
+            if (crc != stored) {
+                ++errors;
+            }
+        }
+        memcpy(dst + s * 2048u, sec + 12u, 2048u);
+    }
+    return errors;
+}
+
 
 

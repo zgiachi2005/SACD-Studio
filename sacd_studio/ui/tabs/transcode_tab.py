@@ -522,9 +522,15 @@ class TranscodeTabMixin:
                         dither_mode=cd_dither,
                         clip_guard=cd_cg,
                         generate_cue=True,
-                        progress_cb=lambda i, tot, msg: self.after(
-                            0, lambda st=i, t=tot, m=msg: (self.tc_progress.set(st / max(1, t)), self.var_tc_status.set(m))
-                        ),
+                        progress_cb=lambda i, tot, msg: (
+                            lambda f: self.after(
+                                0,
+                                lambda fr=f, p=int(round(f * 100.0)), m=msg: (
+                                    self.tc_progress.set(fr),
+                                    self.var_tc_status.set(f"{p}% — {m}"),
+                                ),
+                            )
+                        )(max(0.0, min(1.0, float(i) / max(1.0, float(tot))))),
                         cancel_event=self.transcode_cancel,
                     )
                     cue_p = str(res.get("cue_path") or eff_out)
@@ -606,7 +612,7 @@ class TranscodeTabMixin:
                         0,
                         lambda i=idx, tot=total, nm=os.path.basename(src_p): (
                             self.tc_progress.set(i / max(1, tot)),
-                            self.var_tc_status.set(f"Transcoding ({i + 1}/{tot}): {nm}"),
+                            self.var_tc_status.set(f"{int(round((i / max(1, tot)) * 100.0))}% — Transcoding ({i + 1}/{tot}): {nm}"),
                         ),
                     )
                     transcode_high_dsd_to_file(
@@ -628,10 +634,16 @@ class TranscodeTabMixin:
                         target_lufs=target_lufs,
                     )
                     ok_count += 1
-                    self.after(0, lambda done_c=ok_count, tot=total: self.tc_progress.set(done_c / max(1, tot)))
+                    self.after(
+                        0,
+                        lambda done_c=ok_count, tot=total: (
+                            self.tc_progress.set(done_c / max(1, tot)),
+                            self.var_tc_status.set(f"{int(round((done_c / max(1, tot)) * 100.0))}% — Completed {done_c}/{tot} file(s)"),
+                        ),
+                    )
                 self.after(
                     0,
-                    lambda tot=total: self.var_tc_status.set(f"Completed {tot} / {tot} DSD64 file(s)!"),
+                    lambda tot=total: self.var_tc_status.set(f"100% — Completed {tot} / {tot} DSD64 file(s)!"),
                 )
             except Exception as exc:
                 self.after(
