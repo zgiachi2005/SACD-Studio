@@ -139,11 +139,18 @@ class InspectTabMixin:
         )
         self.btn_verify.pack(side="left", padx=(0, 5))
         self.btn_export_info = ctk.CTkButton(
-            vbtns, text="info.txt...", width=82, height=30, corner_radius=8,
+            vbtns, text="info.txt...", width=76, height=30, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=11),
             command=self._export_info_txt,
         )
-        self.btn_export_info.pack(side="left")
+        self.btn_export_info.pack(side="left", padx=(0, 5))
+        self.btn_compare_iso = ctk.CTkButton(
+            vbtns, text="Compare...", width=82, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=BADGE_FG,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            command=self._open_iso_diff_dialog,
+        )
+        self.btn_compare_iso.pack(side="left")
 
         insp_wrap = ctk.CTkFrame(map_card, fg_color=BG_TABLE, corner_radius=8, border_width=1, border_color=BORDER)
         insp_wrap.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 8))
@@ -200,7 +207,18 @@ class InspectTabMixin:
             progress_color=ACCENT, button_color=TEXT_MAIN,
             font=ctk.CTkFont(family="Segoe UI", size=12), text_color=TEXT_MUTED,
         )
-        self.sw_shrink_dst.pack(side="left")
+        self.sw_shrink_dst.pack(side="left", padx=(0, 12))
+
+        ctk.CTkCheckBox(
+            srow1, text="Auto-Verify", variable=self.var_auto_verify, width=88,
+            checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkCheckBox(
+            srow1, text="Save Reports", variable=self.var_auto_verify_reports, width=96,
+            checkbox_width=16, checkbox_height=16, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left")
 
         srow2 = ctk.CTkFrame(shrink_card, fg_color="transparent")
         srow2.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 6))
@@ -450,11 +468,11 @@ class InspectTabMixin:
         self._set_insp_busy(True)
         self.insp_cancel.clear()
         self.insp_progress.set(0)
+        from sacd_studio.core.progress import ProgressTracker
+        tracker = ProgressTracker(total_bytes=os.path.getsize(src_iso))
 
         def on_prog(step, total, msg):
-            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
-            pct = int(round(frac * 100.0))
-            label = f"{pct}% — {msg}"
+            frac, label = tracker.update(step, total, msg)
             self.after(0, lambda f=frac, m=label: (self.insp_progress.set(f), self.var_insp_status.set(m)))
 
         def worker():
@@ -464,12 +482,21 @@ class InspectTabMixin:
                     out_iso_path=out_iso,
                     progress_cb=on_prog,
                     cancel_event=self.insp_cancel,
+                    verify_edc=True,
                 )
                 self.after(0, lambda: self._on_2064_done(out_iso, res, None))
             except Exception as exc:
                 self.after(0, lambda: self._on_2064_done(out_iso, None, exc))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _open_iso_diff_dialog(self):
+        from sacd_studio.ui.dialogs.iso_diff_dialog import IsoDiffDialog
+        IsoDiffDialog(
+            self,
+            iso_a=self.var_insp_iso.get().strip(),
+            iso_b=(self.last_reauth_iso or "").strip(),
+        )
 
     def _on_2064_done(self, out_iso: str, res: Optional[dict], error: Optional[Exception]):
         self._set_insp_busy(False)
@@ -484,13 +511,15 @@ class InspectTabMixin:
             self.insp_progress.set(1.0)
             saved_mb = res["saved_bytes"] / (1024 * 1024)
             out_mb = res["out_size"] / (1024 * 1024)
+            edc_err = int(res.get("edc_errors", 0))
+            edc_note = f" • EDC err: {edc_err}"
             self.var_insp_status.set(
-                f"Converted to clean 2,048B ISO: {os.path.basename(out_iso)} ({out_mb:.1f} MB, {saved_mb:.1f} MB stripped)"
+                f"100% — Converted to clean 2,048B ISO: {os.path.basename(out_iso)} ({out_mb:.1f} MB, {saved_mb:.1f} MB stripped{edc_note})"
             )
             messagebox.showinfo(
                 "2064B -> 2048B Conversion Complete",
                 f"Created clean 2,048B Scarlet Book ISO:\n{out_iso}\n\n"
-                f"Sectors: {res['sectors_converted']:,}  •  Saved: {saved_mb:.2f} MB",
+                f"Sectors: {res['sectors_converted']:,}  •  Saved: {saved_mb:.2f} MB  •  EDC Errors: {edc_err}",
             )
 
     def _start_verify_iso(self):
@@ -505,11 +534,11 @@ class InspectTabMixin:
         self._set_insp_busy(True)
         self.insp_cancel.clear()
         self.insp_progress.set(0)
+        from sacd_studio.core.progress import ProgressTracker
+        tracker = ProgressTracker(total_bytes=disc.file_size)
 
         def on_prog(step, total, msg):
-            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
-            pct = int(round(frac * 100.0))
-            label = f"{pct}% — {msg}"
+            frac, label = tracker.update(step, total, msg)
             self.after(0, lambda f=frac, m=label: (self.insp_progress.set(f), self.var_insp_status.set(m)))
 
         def worker():
@@ -621,14 +650,32 @@ class InspectTabMixin:
         if not out_iso:
             return
 
+        from sacd_studio.core.disk_check import check_disk_space, estimate_reauthor_bytes
+        from sacd_studio.core.progress import ProgressTracker
+
+        est_out, est_tmp = estimate_reauthor_bytes(self.insp_disc, keep_stereo, keep_mch, use_dst)
+        dcheck = check_disk_space(out_iso, est_out, est_tmp)
+        if not dcheck.ok:
+            if not messagebox.askyesno("Low Disk Space Warning", f"{dcheck.message}\n\nContinue anyway?"):
+                return
+
+        total_dur = 0.0
+        for a in self.insp_disc.areas:
+            if a.is_multichannel and not keep_mch:
+                continue
+            if (not a.is_multichannel) and not keep_stereo:
+                continue
+            total_dur += sum(max(0.0, float(t.duration_sec or 0.0)) for t in a.tracks)
+        want_verify = bool(self.var_auto_verify.get())
+        want_reports = bool(self.var_auto_verify_reports.get())
+
         self._set_insp_busy(True)
         self.insp_cancel.clear()
         self.insp_progress.set(0)
+        tracker = ProgressTracker(audio_duration_sec=total_dur, total_bytes=est_out)
 
         def on_prog(step, total, msg):
-            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
-            pct = int(round(frac * 100.0))
-            label = f"{pct}% — {msg}"
+            frac, label = tracker.update(step, total, msg)
             self.after(0, lambda f=frac, m=label: (self.insp_progress.set(f), self.var_insp_status.set(m)))
 
         def worker():
@@ -643,13 +690,29 @@ class InspectTabMixin:
                     cancel_event=self.insp_cancel,
                     workers=workers,
                 )
-                self.after(0, lambda: self._on_reauthor_done(out_iso, res, None))
+                extra_note = ""
+                if want_verify or want_reports:
+                    self.after(0, lambda: self.var_insp_status.set("Auto-verifying re-authored SACD ISO..."))
+                    out_disc = inspect_sacd_iso(out_iso)
+                    rep = verify_sacd_iso(out_disc, cancel_event=self.insp_cancel, compute_fingerprints=False)
+                    extra_note = f" • Verify: {'PASSED' if rep.passed else f'FAILED ({len(rep.errors)} err)'}"
+                    if want_reports:
+                        out_stem = os.path.splitext(out_iso)[0]
+                        with open(f"{out_stem}_info.txt", "w", encoding="utf-8") as fh:
+                            fh.write(format_iso_info_report(out_disc, verify_report=rep))
+                        try:
+                            from sacd_studio.dsp.loudness import generate_album_dr_report
+                            generate_album_dr_report(out_iso, f"{out_stem}_DR.txt", workers=workers, cancel_event=self.insp_cancel)
+                            extra_note += " • Saved _info.txt + _DR.txt"
+                        except Exception:
+                            extra_note += " • Saved _info.txt"
+                self.after(0, lambda en=extra_note: self._on_reauthor_done(out_iso, res, None, en))
             except Exception as exc:
-                self.after(0, lambda: self._on_reauthor_done(out_iso, None, exc))
+                self.after(0, lambda e=exc: self._on_reauthor_done(out_iso, None, e, ""))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_reauthor_done(self, out_iso: str, summary: Optional[dict], error: Optional[Exception]):
+    def _on_reauthor_done(self, out_iso: str, summary: Optional[dict], error: Optional[Exception], extra_note: str = ""):
         self._set_insp_busy(False)
         if isinstance(error, BuildCancelledError):
             self.insp_progress.set(0)
@@ -664,11 +727,11 @@ class InspectTabMixin:
             out_mb = summary["out_size"] / (1024 * 1024)
             pct = summary["saved_pct"]
             self.var_insp_status.set(
-                f"Re-authored {os.path.basename(out_iso)}: {src_mb:.1f} MB -> {out_mb:.1f} MB ({pct:+.1f}% saved)"
+                f"100% — Re-authored {os.path.basename(out_iso)}: {src_mb:.1f} MB -> {out_mb:.1f} MB ({pct:+.1f}% saved){extra_note}"
             )
             messagebox.showinfo(
                 "Re-authoring Complete",
                 f"Created: {out_iso}\n"
                 f"Areas kept: {', '.join(summary['areas_kept'])}\n"
-                f"Size: {src_mb:.2f} MB -> {out_mb:.2f} MB ({pct:.1f}% reduction)",
+                f"Size: {src_mb:.2f} MB -> {out_mb:.2f} MB ({pct:.1f}% reduction){extra_note}",
             )

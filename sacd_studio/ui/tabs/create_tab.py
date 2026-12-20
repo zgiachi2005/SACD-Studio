@@ -341,8 +341,23 @@ class CreateTabMixin:
             "Active Authoring & DSP chain. Click to open Authoring & DSP Settings.",
         )
 
+        auto_row = ctk.CTkFrame(out_card, fg_color="transparent")
+        auto_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 2))
+        ctk.CTkCheckBox(
+            auto_row, text="Auto-verify integrity after build",
+            variable=self.var_auto_verify, height=22, checkbox_width=16, checkbox_height=16,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(0, 14))
+        ctk.CTkCheckBox(
+            auto_row, text="Save _info.txt + DR report alongside ISO",
+            variable=self.var_auto_verify_reports, height=22, checkbox_width=16, checkbox_height=16,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=11), text_color=TEXT_MUTED,
+        ).pack(side="left")
+
         build_row = ctk.CTkFrame(out_card, fg_color="transparent")
-        build_row.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
+        build_row.grid(row=5, column=0, sticky="ew", padx=16, pady=(2, 4))
         build_row.columnconfigure(0, weight=1)
 
         self.progress = ctk.CTkProgressBar(build_row, height=10, corner_radius=5, fg_color=BG_INPUT, progress_color=ACCENT)
@@ -382,7 +397,7 @@ class CreateTabMixin:
         ctk.CTkLabel(
             out_card, textvariable=self.var_status, font=ctk.CTkFont(family="Segoe UI", size=11),
             text_color=TEXT_MUTED, anchor="w",
-        ).grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 10))
+        ).grid(row=6, column=0, sticky="ew", padx=16, pady=(0, 10))
 
         self._update_dsp_pill()
         return page
@@ -1113,15 +1128,31 @@ class CreateTabMixin:
         stereo_tracks = [e.track for e in self.stereo_entries]
         mch_tracks = [e.track for e in self.mch_entries]
 
+        from sacd_studio.core.disk_check import check_disk_space, estimate_iso_build_bytes
+        from sacd_studio.core.progress import ProgressTracker
+
+        est_out, est_tmp = estimate_iso_build_bytes(stereo_tracks, mch_tracks, use_dst)
+        dcheck = check_disk_space(out_path, est_out, est_tmp)
+        if not dcheck.ok:
+            if not messagebox.askyesno("Low Disk Space Warning", f"{dcheck.message}\n\nContinue anyway?"):
+                return
+
+        total_audio_sec = sum(max(0.0, float(t.duration_seconds or 0.0)) for t in stereo_tracks) + sum(
+            max(0.0, float(t.duration_seconds or 0.0)) for t in mch_tracks
+        )
+        want_verify = bool(self.var_auto_verify.get())
+        want_reports = bool(self.var_auto_verify_reports.get())
+
         self.building = True
         self.build_cancel.clear()
         self.btn_build.configure(state="disabled", text="Building...")
         self.btn_build_cancel.configure(state="normal")
         self.progress.set(0)
+        tracker = ProgressTracker(audio_duration_sec=total_audio_sec, total_bytes=est_out)
 
         def on_progress(step, total, msg):
-            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
-            self.after(0, lambda f=frac, m=msg: (self.progress.set(f), self.var_status.set(m)))
+            frac, label = tracker.update(step, total, msg)
+            self.after(0, lambda f=frac, m=label: (self.progress.set(f), self.var_status.set(m)))
 
         def worker():
             try:
@@ -1159,13 +1190,32 @@ class CreateTabMixin:
                     auto_headroom=auto_headroom,
                     pcm_gain_db=pcm_gain_db,
                 )
-                self.after(0, lambda: self._on_build_done(out_path, None))
+                extra_note = ""
+                if want_verify or want_reports:
+                    from sacd_studio.core.sacd_extractor import format_iso_info_report, inspect_sacd_iso, verify_sacd_iso
+                    self.after(0, lambda: self.var_status.set("Auto-verifying built SACD ISO..."))
+                    built_disc = inspect_sacd_iso(out_path)
+                    rep = verify_sacd_iso(built_disc, cancel_event=self.build_cancel, compute_fingerprints=False)
+                    extra_note = f" • Verify: {'PASSED' if rep.passed else f'FAILED ({len(rep.errors)} err)'}"
+                    if want_reports:
+                        stem = os.path.splitext(out_path)[0]
+                        info_p = f"{stem}_info.txt"
+                        with open(info_p, "w", encoding="utf-8") as fh:
+                            fh.write(format_iso_info_report(built_disc, verify_report=rep))
+                        try:
+                            from sacd_studio.dsp.loudness import generate_album_dr_report
+                            dr_p = f"{stem}_DR.txt"
+                            generate_album_dr_report(out_path, dr_p, workers=workers, cancel_event=self.build_cancel)
+                            extra_note += " • Saved _info.txt + _DR.txt"
+                        except Exception:
+                            extra_note += " • Saved _info.txt"
+                self.after(0, lambda en=extra_note: self._on_build_done(out_path, None, en))
             except Exception as exc:
-                self.after(0, lambda: self._on_build_done(out_path, exc))
+                self.after(0, lambda e=exc: self._on_build_done(out_path, e, ""))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_build_done(self, out_path: str, error: Optional[Exception]):
+    def _on_build_done(self, out_path: str, error: Optional[Exception], extra_note: str = ""):
         self.building = False
         self.btn_build.configure(state="normal", text="Build SACD ISO")
         self.btn_build_cancel.configure(state="disabled")
@@ -1179,16 +1229,21 @@ class CreateTabMixin:
             self.last_built_iso = out_path
             if hasattr(self, "btn_build_burn"):
                 self.btn_build_burn.configure(state="normal")
-            # Also copy Cover.jpg alongside the authored ISO if a cover image is selected
+            # Save optimized Cover.jpg (<= 1400 px) alongside the authored ISO
             cov = self.var_cover.get().strip()
             if cov and os.path.isfile(cov):
-                dst_cov = os.path.join(os.path.dirname(out_path), f"Cover{os.path.splitext(cov)[1].lower()}")
-                if os.path.abspath(cov) != os.path.abspath(dst_cov):
-                    try:
-                        shutil.copy2(cov, dst_cov)
-                    except OSError:
-                        pass
+                iso_dir = os.path.dirname(os.path.abspath(out_path))
+                try:
+                    from sacd_studio.core.artwork import prepare_cover_for_iso_dir
+                    prepare_cover_for_iso_dir(cov, iso_dir, max_dim=1400)
+                except Exception:
+                    dst_cov = os.path.join(iso_dir, f"Cover{os.path.splitext(cov)[1].lower()}")
+                    if os.path.abspath(cov) != os.path.abspath(dst_cov):
+                        try:
+                            shutil.copy2(cov, dst_cov)
+                        except OSError:
+                            pass
             self.progress.set(1.0)
             sz_mb = os.path.getsize(out_path) / (1024 * 1024)
-            self.var_status.set(f"Built {os.path.basename(out_path)} ({sz_mb:.2f} MB)")
-            messagebox.showinfo("Success", f"SACD ISO created successfully:\n{out_path}")
+            self.var_status.set(f"100% — Built {os.path.basename(out_path)} ({sz_mb:.2f} MB){extra_note}")
+            messagebox.showinfo("Success", f"SACD ISO created successfully:\n{out_path}{extra_note}")

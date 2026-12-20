@@ -207,6 +207,8 @@ class SacdBuilderApp(
         self.var_shrink_mode = tk.StringVar(value="DST Compress (~50%)")
         self.var_shrink_dst = tk.BooleanVar(value=True)
         self.var_insp_fingerprints = tk.BooleanVar(value=True)
+        self.var_auto_verify = tk.BooleanVar(value=False)
+        self.var_auto_verify_reports = tk.BooleanVar(value=False)
 
         # Batch Queue & Watch Folder state
         self.batch_jobs: List[BatchJob] = []

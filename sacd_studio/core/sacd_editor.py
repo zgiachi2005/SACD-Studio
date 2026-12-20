@@ -258,12 +258,17 @@ def patch_sacd_iso_metadata(
                     _write_sectors(f, disc.sector_size, disc.data_offset, area.toc2_start_lsn, patched_toc)
 
     if cover_path and os.path.isfile(cover_path):
-        dst_cov = os.path.join(os.path.dirname(os.path.abspath(iso_path)), f"Cover{os.path.splitext(cover_path)[1].lower()}")
-        if os.path.abspath(cover_path) != os.path.abspath(dst_cov):
-            try:
-                shutil.copy2(cover_path, dst_cov)
-            except OSError:
-                pass
+        iso_dir = os.path.dirname(os.path.abspath(iso_path))
+        try:
+            from sacd_studio.core.artwork import prepare_cover_for_iso_dir
+            prepare_cover_for_iso_dir(cover_path, iso_dir, max_dim=1400)
+        except Exception:
+            dst_cov = os.path.join(iso_dir, f"Cover{os.path.splitext(cover_path)[1].lower()}")
+            if os.path.abspath(cover_path) != os.path.abspath(dst_cov):
+                try:
+                    shutil.copy2(cover_path, dst_cov)
+                except OSError:
+                    pass
 
     return inspect_sacd_iso(iso_path)
 

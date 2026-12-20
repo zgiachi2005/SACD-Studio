@@ -1,0 +1,922 @@
+% !TEX program = pdflatex
+% Compile twice for Table of Contents and cross-references:
+%   pdflatex SACD_Studio_Manual.tex
+%   pdflatex SACD_Studio_Manual.tex
+\documentclass[11pt,a4paper,oneside]{report}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=2.2cm,headheight=14pt]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage[table]{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,calc,fit}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage[most]{tcolorbox}
+\usepackage[colorlinks=true,linkcolor=accentdark,urlcolor=accentblue,citecolor=accentdark]{hyperref}
+
+% ---------------------------------------------------------------------------
+% Dark-Studio Inspired Print Palette
+% ---------------------------------------------------------------------------
+\definecolor{accentblue}{HTML}{1E5AA8}
+\definecolor{accentdark}{HTML}{13396B}
+\definecolor{softblue}{HTML}{EEF4FB}
+\definecolor{slatebg}{HTML}{F4F6F9}
+\definecolor{slateborder}{HTML}{C6D0DC}
+\definecolor{warntint}{HTML}{FFF6E5}
+\definecolor{warnborder}{HTML}{C47D0E}
+\definecolor{oktint}{HTML}{EDF7F0}
+\definecolor{okborder}{HTML}{2A7A43}
+\definecolor{codebg}{HTML}{F7F8FA}
+\definecolor{codefg}{HTML}{1F2937}
+\definecolor{mutedtxt}{HTML}{4B5563}
+
+% ---------------------------------------------------------------------------
+% Typography, Headers & Boxes
+% ---------------------------------------------------------------------------
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlist{topsep=3pt,itemsep=2pt,leftmargin=1.4em}
+
+\titleformat{\chapter}[display]
+  {\normalfont\huge\bfseries\color{accentdark}}
+  {\filleft\Large\scshape\color{accentblue}\chaptertitlename\ \thechapter}
+  {0.6ex}
+  {\titlerule[1.5pt]\vspace{1.2ex}\filright}
+  [\vspace{0.8ex}{\color{slateborder}\titlerule[0.5pt]}]
+
+\titleformat{\section}
+  {\normalfont\Large\bfseries\color{accentdark}}
+  {\thesection}{0.8em}{}
+\titleformat{\subsection}
+  {\normalfont\large\bfseries\color{accentblue}}
+  {\thesubsection}{0.7em}{}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{mutedtxt}\nouppercase{\leftmark}}
+\fancyhead[R]{\small\color{mutedtxt}SACD Studio v1.56 Reference Manual}
+\fancyfoot[C]{\small\color{mutedtxt}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\newtcolorbox{infobox}[1][Note]{
+  colback=softblue,
+  colframe=accentblue,
+  coltitle=white,
+  fonttitle=\bfseries\small,
+  title=#1,
+  boxrule=0.6pt,
+  arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,
+  breakable
+}
+
+\newtcolorbox{warnbox}[1][Important]{
+  colback=warntint,
+  colframe=warnborder,
+  coltitle=white,
+  fonttitle=\bfseries\small,
+  title=#1,
+  boxrule=0.6pt,
+  arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,
+  breakable
+}
+
+\newtcolorbox{specbox}[1][Audiophile Note]{
+  colback=oktint,
+  colframe=okborder,
+  coltitle=white,
+  fonttitle=\bfseries\small,
+  title=#1,
+  boxrule=0.6pt,
+  arc=2pt,
+  left=8pt,right=8pt,top=6pt,bottom=6pt,
+  breakable
+}
+
+\lstdefinelanguage{bashcmd}{
+  morekeywords={python,python3,pip,pytest,pdflatex,Get-FileHash,Unblock-File,apt,brew},
+  sensitive=true,
+  morecomment=[l]{\#},
+  morestring=[b]"
+}
+
+\lstset{
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\footnotesize\color{codefg},
+  frame=single,
+  rulecolor=\color{slateborder},
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=2,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt,
+  commentstyle=\color{mutedtxt}\itshape,
+  keywordstyle=\color{accentdark}\bfseries,
+  stringstyle=\color{okborder}
+}
+
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\dB}{\ensuremath{\,\mathrm{dB}}}
+\newcommand{\dBFS}{\ensuremath{\,\mathrm{dBFS}}}
+\newcommand{\kHz}{\ensuremath{\,\mathrm{kHz}}}
+\newcommand{\MHz}{\ensuremath{\,\mathrm{MHz}}}
+\newcommand{\us}{\ensuremath{\,\mu\mathrm{s}}}
+\pdfstringdefDisableCommands{%
+  \def\code#1{#1}%
+  \def\,{ }%
+  \def\ldots{...}%
+}
+
+\begin{document}
+
+% ---------------------------------------------------------------------------
+% Title Page
+% ---------------------------------------------------------------------------
+\begin{titlepage}
+  \centering
+  \vspace*{2.2cm}
+  {\color{accentblue}\rule{\textwidth}{2.5pt}}\\[0.8cm]
+  {\Huge\bfseries\color{accentdark} SACD Studio\\[0.3cm]}
+  {\LARGE\color{accentblue} Complete User Guide \& Audiophile Pipeline Manual\\[0.5cm]}
+  {\large Mastering, Scarlet Book ISO Authoring, Red Book CD Export,\\
+  Lossless DST Archival, Disc Burning \& Bit-Exact Playback\\[0.8cm]}
+  {\color{slateborder}\rule{\textwidth}{1pt}}\\[1.5cm]
+
+  \begin{tikzpicture}[
+    node distance=0.35cm and 0.45cm,
+    blk/.style={draw=accentblue,fill=softblue,rounded corners=3pt,
+                minimum width=2.45cm,minimum height=0.9cm,
+                font=\scriptsize\bfseries,align=center,text=accentdark},
+    arr/.style={-{Stealth[length=2.2mm]},thick,accentblue}
+  ]
+    \node[blk] (in) {PCM / DSD\\HDCD / ISO};
+    \node[blk,right=of in] (dsp) {Pre-SDM DSP\\-6 dB / LUFS};
+    \node[blk,right=of dsp] (fir) {AVX2 8$\times$\\Polyphase FIR};
+    \node[blk,right=of fir] (sdm) {CRFB / CLANS\\1-bit DSD64};
+    \node[blk,right=of sdm] (out) {Scarlet Book\\3-in-14 / DST};
+    \draw[arr] (in) -- (dsp);
+    \draw[arr] (dsp) -- (fir);
+    \draw[arr] (fir) -- (sdm);
+    \draw[arr] (sdm) -- (out);
+  \end{tikzpicture}
+
+  \vfill
+
+  \begin{tabular}{rl}
+    \textbf{Software Version:} & v1.56 \\
+    \textbf{Repository:}       & \url{https://github.com/zgiachi2005/SACD-Studio} \\
+    \textbf{Support:}          & \url{https://ko-fi.com/zgiachi} \\
+    \textbf{License:}          & MIT License (see \code{THIRD\_PARTY\_LICENSES.md} for external tools) \\
+    \textbf{Document Date:}    & December 20, 2026 \\
+  \end{tabular}
+
+  \vspace{1.2cm}
+  {\color{accentdark}\rule{\textwidth}{1.5pt}}
+\end{titlepage}
+
+\pagenumbering{roman}
+\tableofcontents
+\clearpage
+\pagenumbering{arabic}
+
+% ===========================================================================
+% CHAPTER 1: INTRODUCTION
+% ===========================================================================
+\chapter{Introduction \& Design Philosophy}
+
+\textbf{SACD Studio} is a cross-platform desktop application (built with CustomTkinter) and full-featured command-line toolkit for legitimate \textbf{Super Audio CD (Scarlet Book) ISO authoring}, \textbf{archival extraction}, \textbf{Red Book Audio CD conversion}, \textbf{optical disc burning}, \textbf{dynamic range / spectral metrology}, and \textbf{bit-exact playback}.
+
+It is engineered from first principles for both everyday music enthusiasts and demanding mastering/archival engineers:
+\begin{itemize}
+  \item \textbf{Deterministic, Transparent Signal Path:} No hidden resampling, no silent loudness destruction, and no opaque ``black-box'' audio blobs. All core DSP math runs in \code{float64} inside native C (\code{sdm5.c}) or audited NumPy modules.
+  \item \textbf{Basic \& Expert Modes:} New users get a streamlined, safe-by-default interface (including \code{-6 dB} PCM SACD reference headroom so hot digital masters cannot overload the delta-sigma modulator), while mastering engineers unlock full modulator order selection, custom JSON CRFB profiles, HDCD/Pre-Emphasis recovery, EBU R128 LUFS targeting, DXD/DSD128+ transcoding, and A/B auditioning.
+  \item \textbf{Bounded Memory Footprint:} Long 5.1 surround albums and high-density vinyl rips are processed in streaming chunks (for PCM-to-DSD64 modulation, DST compression, ISO re-authoring, extraction, and CD export) with explicit buffer release and garbage collection after each track.
+  \item \textbf{Clean Open-Source Engineering:} Zero precompiled executables or DLLs are committed to Git. Native C libraries compile cleanly via \code{scripts/build\_native.py}, and external CLI tools (\code{cladst}, \code{wavpack}/\code{wvunpack}) are fetched with enforced SHA-256 verification.
+\end{itemize}
+
+\section{Supported Audio Formats \& Containers}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Direction} & \textbf{Formats / Extensions} & \textbf{Notes} \\
+\midrule
+Authoring Inputs & \code{.dsf}, \code{.dff}, \code{.wv} (DSD) & DSD64/128/256/512; stereo (2.0) and multichannel (4.0/5.0/5.1) \\
+                 & \code{.flac}, \code{.wav}, \code{.aiff}, \code{.m4a}, \code{.ape}, \code{.ofr} & PCM decoded via FFmpeg; auto-modulated to DSD64 \\
+                 & \code{.cue}, \code{.iso} & CUE sheets (incl.\ \code{FLAGS PRE}) \& lossless ISO compilation \\
+Extraction Outputs & \code{.dsf}, \code{.dff}, \code{.wv} & Bit-exact DSD64 extraction (DST decoded losslessly if needed) \\
+                   & \code{FLAC}, \code{WAV} (24b/32f), \code{ALAC}, \code{AIFF} & Configurable rate, +0/+3/+6\dB{} gain, LPF, clip guard \\
+                   & \code{DXD} (352.8\kHz{} / 24-bit) & Studio post-production mezzanine \\
+                   & \code{cd\_redbook} (16-bit / 44.1\kHz{} + \code{.cue}) & Multi-stage linear-phase decimation + TPDF dither \\
+Disc Images & Scarlet Book \code{.iso} (2,048 B / 2,064 B) & Unencrypted images only; single-pass EDC stripping \\
+\bottomrule
+\end{tabular}
+\caption{Supported input and output formats in SACD Studio.}
+\end{table}
+
+\section{Intended Use, Legal Disclaimer \& Support}
+
+\begin{warnbox}[Disclaimer \& Legitimate Use Only]
+SACD Studio is intended strictly for \textbf{legitimate Super Audio CD authoring from user-owned masters} and \textbf{personal archival / format preservation}. It contains \textbf{no DRM circumvention, copy-protection bypass, cryptographic keys, or console/drive exploit routines} (e.g., PS3/Blu-ray dumping or proprietary decryption). It operates solely on unencrypted Scarlet Book \code{.iso} images and standard audio formats. Users remain responsible for complying with applicable copyright laws.
+\end{warnbox}
+
+\textbf{License:} SACD Studio source code is released under the \textbf{MIT License} (\code{LICENSE}). Third-party tools (\code{cladst} GPL-3.0, \code{WavPack} BSD-3-Clause, \code{FFmpeg}, etc.) are documented in \code{THIRD\_PARTY\_LICENSES.md}.
+
+\textbf{Support Development:} If SACD Studio helps your mastering or archival workflow, you can support ongoing development at \url{https://ko-fi.com/zgiachi}.
+
+% ===========================================================================
+% CHAPTER 2: INSTALLATION & SETUP
+% ===========================================================================
+\chapter{Installation, Dependencies \& Native Builds}
+
+\section{Option A: Portable Windows Executable}
+Pre-built portable \code{SACD.Studio.exe} binaries are published on GitHub Releases via GitHub Actions (triggered on release tags \code{v*} or manual \code{workflow\_dispatch}). Because the executable is not signed with a paid Authenticode certificate, Windows Defender SmartScreen may display \emph{``Windows protected your PC''} on first launch.
+
+\begin{enumerate}
+  \item Download both \code{SACD.Studio.exe} and \code{SACD.Studio.exe.sha256} from the release page.
+  \item Verify integrity in PowerShell:
+\begin{lstlisting}[language=bashcmd]
+Get-FileHash .\SACD.Studio.exe -Algorithm SHA256
+\end{lstlisting}
+  \item Compare the digest against \code{SACD.Studio.exe.sha256}.
+  \item Permit execution by clicking \textbf{More info $\rightarrow$ Run anyway}, or right-clicking the file $\rightarrow$ \textbf{Properties $\rightarrow$ Unblock}, or running:
+\begin{lstlisting}[language=bashcmd]
+Unblock-File -Path ".\SACD.Studio.exe"
+\end{lstlisting}
+\end{enumerate}
+
+\section{Option B: Running \& Building from Source}
+Running from source works on \textbf{Windows}, \textbf{Linux}, and \textbf{macOS} with Python~3.10+.
+
+\subsection{Step 1: Python Dependencies}
+\begin{lstlisting}[language=bashcmd]
+pip install -r requirements.txt
+pip install pytest   # optional, for automated verification
+\end{lstlisting}
+Key Python dependencies include \code{numpy}, \code{customtkinter}, \code{Pillow}, and (on Windows) \code{windnd} for native drag-and-drop.
+
+\subsection{Step 2: Compile Native C Libraries (\code{sdm5} \& \code{audio\_out})}
+Requires GCC (\code{gcc} / MinGW-w64), Clang, or MSVC Build Tools:
+\begin{lstlisting}[language=bashcmd]
+python scripts/build_native.py
+\end{lstlisting}
+This compiles platform-specific shared libraries into the gitignored \code{bin/} folder:
+\begin{itemize}
+  \item \textbf{Linux:} \code{bin/libsdm5.so}
+  \item \textbf{macOS:} \code{bin/libsdm5.dylib}
+  \item \textbf{Windows:} \code{bin/sdm5.dll} and \code{bin/audio\_out.dll} (WASAPI Shared/Exclusive/DoP v1.1 + ASIO v2.x)
+\end{itemize}
+If \code{sdm5} is not compiled yet, SACD Studio automatically falls back to pure-Python NumPy modulation (significantly slower but functionally equivalent).
+
+\subsection{Step 3: Fetch External CLI Tools (\code{cladst}, \code{wavpack}, \code{FFmpeg})}
+\begin{lstlisting}[language=bashcmd]
+python scripts/fetch_tools.py
+\end{lstlisting}
+\code{fetch\_tools.py} downloads official pinned releases and verifies \textbf{SHA-256 digests} before extracting into \code{bin/}:
+\begin{itemize}
+  \item \textbf{cladst v0.1.0} (GPL-3.0): MPEG-4 DST lossless encoder (Windows, Linux x86\_64, macOS arm64/x64).
+  \item \textbf{WavPack v5.9.0} (BSD-3-Clause): DSD WavPack (\code{.wv}) compression and unpacking (Windows auto-fetch; on Linux/macOS install via \code{apt install wavpack} or \code{brew install wavpack}).
+  \item \textbf{FFmpeg / ffprobe / ffplay}: Required for PCM decoding, FLAC/ALAC/WAV encoding, HDCD probing, EBU R128 loudness scanning, and fallback playback. Install via OS package manager or (on Windows) inside \textbf{Tools \& Settings $\rightarrow$ Download FFmpeg}.
+\end{itemize}
+
+\subsection{Step 4: Diagnostics, Launch \& Testing}
+\begin{lstlisting}[language=bashcmd]
+python main.py check-tools   # Verify native libraries and external binaries
+python main.py               # Launch Desktop GUI
+pytest -v                    # Run automated test suites
+\end{lstlisting}
+
+\section{Portable Settings \& Repository Layout}
+When the application root directory is writable, SACD Studio stores preferences in \code{settings.json} right alongside the executable (portable mode); otherwise it falls back to \code{\textasciitilde/.sacd\_studio/settings.json}.
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Path} & \textbf{Responsibility} \\
+\midrule
+\code{main.py} / \code{gui.py} & CLI entry point \& desktop GUI compatibility launcher \\
+\code{sacd\_studio/core/} & \code{sacd\_builder}, \code{sacd\_extractor}, \code{sacd\_reauthor}, \code{sacd\_editor}, \code{dsd\_reader}, \\
+                          & \code{dst\_encoder}, \code{cd\_exporter}, \code{iso\_diff}, \code{artwork}, \code{disk\_check}, \code{progress}, \code{cue\_utils} \\
+\code{sacd\_studio/dsp/}  & \code{sdm5.c} (C AVX2/FMA FIR, CRFB SDM, packer, EDC), \code{sdm\_native}, \\
+                          & \code{mastering}, \code{dsd\_to\_cd}, \code{analyzer}, \code{loudness} (EBU R128 + L/R TT-DR14) \\
+\code{sacd\_studio/services/} & \code{audio\_out.c}, \code{audio\_player}, \code{disc\_burner}, \code{metadata\_lookup}, \code{tools\_manager}, \code{watch\_folder} \\
+\code{sacd\_studio/ui/}   & Theme, main window, tabs (\code{create}, \code{extract}, \code{inspect}, \code{batch}, \code{transcode}), dialogs, widgets \\
+\code{docs/SACD\_Studio\_Manual.tex} & This complete LaTeX user \& internals reference manual \\
+\code{tests/}            & \code{test\_v120.py}, \code{test\_v130.py}, \code{test\_v140.py}, \code{test\_v145.py} \\
+\bottomrule
+\end{tabular}
+\caption{Modular package layout of SACD Studio.}
+\end{table}
+
+% ===========================================================================
+% CHAPTER 3: DESKTOP GUI WORKFLOWS
+% ===========================================================================
+\chapter{Desktop GUI Workflows}
+
+SACD Studio features a dark-studio interface organized around a left navigation sidebar, a \textbf{Basic / Expert Mode} toggle, a persistent bottom \textbf{Audition Bar}, and dedicated modal dialogs for advanced settings and optical burning.
+
+\section{Create SACD ISO}
+The authoring workspace builds single-area Stereo 2.0 (\code{TWOCHTOC}), single-area Multichannel 4.0/5.0/5.1 (\code{MULCHTOC}), or dual-area hybrid ISOs.
+
+\begin{enumerate}
+  \item \textbf{Add Tracks:} Drag and drop or click to add \code{.dsf}, \code{.dff}, \code{.wv}, \code{.flac}, \code{.wav}, \code{.aiff}, \code{.m4a}, \code{.cue}, or existing SACD \code{.iso} files (lossless ISO-to-ISO compilation). Stereo and multichannel tracks are routed automatically into Area~1 and Area~2.
+  \item \textbf{Edit Disc \& Track Metadata:} Set Album Title, Album Artist, Catalog, Genre (Scarlet Book Table~1), Release Year, Publisher, Copyright, Cover Art, and per-track Title, Performer, \textbf{ISRC}, Songwriter, and Arranger. You can also query \textbf{MusicBrainz} via the Lookup dialog.
+  \item \textbf{Output \& Authoring Panel:} Select the output \code{.iso} path and review the clickable \textbf{Active Authoring \& DSP Chain Summary Pill}. Click \textbf{Authoring \& DSP Settings\ldots} (enabled in Expert Mode; disabled cleanly in Basic Mode with safe defaults) to configure three staged tabs with \textbf{Reset to Defaults}, \textbf{Cancel}, and \textbf{Apply}:
+  \begin{itemize}
+    \item \emph{Sigma-Delta \& Resampling:} Modulator order (\code{5th CRFB}, \code{5th Gentle}, \code{7th CRFB}, \code{8th CLANS}, or custom JSON), Dither (\code{TPDF}, \code{RPDF}, \code{Shaped TPDF}, \code{None}), SoXR/FIR Preset (\code{Fast}, \code{Balanced}, \code{Archival}), Pre-SDM Limiter/Soft-Clipper, HDCD Auto-Decode, and IEC 60908 De-Emphasis.
+    \item \emph{Loudness \& Multichannel:} Album Gain (\textbf{\code{-6 dB (PCM SACD Ref)}} default to prevent SDM saturation on 0\dBFS{} PCM masters), Target LUFS (\code{Off} / \code{Album} / \code{Track}), Auto BS.775 2.0 Downmix, DC Block, Phase Invert ($\varnothing$), and Channel Layout mapping.
+    \item \emph{Disc \& Authoring:} DST Lossless compression, Gapless playback, and Crossfade duration (seconds).
+  \end{itemize}
+  \item \textbf{Auto-Verify \& Disk-Space Pre-Check:} Enable \textbf{Auto-verify integrity after build} (and optionally \textbf{Save \_info.txt + DR report alongside ISO}) for an unattended single-pass check. Before writing begins, SACD Studio runs \code{shutil.disk\_usage} on both the output drive and temp directory and warns if space is insufficient.
+  \item \textbf{Cover Art Optimization:} When cover art is provided, an optimized \code{Cover.jpg} ($\le 1400\text{ px}$, progressive JPEG, $q=92$) is automatically saved beside the ISO.
+  \item \textbf{Live Speed \& ETA:} The progress bar reports percentage, realtime multiplier (e.g.\ \code{14.2x}), and smoothed \code{ETA mm:ss}. After completion, you can jump straight into \textbf{Burn ISO\ldots} to write an SACD-R disc.
+\end{enumerate}
+
+\section{Extract SACD ISO}
+Open any unencrypted Scarlet Book \code{.iso} image to browse its Stereo and Multichannel areas, inspect track durations and formats, run loudness scans, audition tracks, or view ultrasonic spectrum plots.
+
+\begin{itemize}
+  \item \textbf{Output Formats:} \code{DSF}, \code{DFF}, \code{WavPack DSD (.wv)}, \code{FLAC}, \code{WAV (24-bit)}, \code{WAV (32-bit float)}, \code{DXD (352.8 kHz/24)}, \code{ALAC (.m4a)}, \code{AIFF}, and \textbf{Red Book Audio CD (16-bit / 44.1\kHz{} + CUE)}.
+  \item \textbf{Extraction DSP Dialog:} Configure PCM sample rate, SACD-to-PCM gain (\code{+0}, \code{+3}, or \code{+6 dB}), ultrasonic low-pass filter (\code{24}, \code{30}, or \code{40 kHz}), true-peak Clip Guard / Soft-Clipper (\code{-0.1 dBFS}), Target LUFS (\code{Album} / \code{Track}), IEC 60908 de-emphasis, ITU-R BS.775 2.0 downmix, 4\,Hz DC block, 180$^\circ$ phase invert, channel remap, filename templates, ReplayGain~2.0 + \code{DYNAMIC\_RANGE} tags, external/embedded CUE sheets, and single-file gapless album extraction.
+  \item \textbf{Embedded Cover Art:} Cover art embedded into DSF (ID3v2 \code{APIC}), FLAC, and ALAC is automatically auto-oriented, RGBA$\rightarrow$RGB flattened, and resized to $\le 1400\text{ px}$ progressive JPEG.
+  \item \textbf{Quick Audio CD Handoff:} After exporting in \code{cd\_redbook} format, click \textbf{Send to Burn Disc} to open the Burn Disc dialog preloaded with the generated \code{.cue} sheet.
+\end{itemize}
+
+\section{Inspect, Verify, Edit Metadata, Shrink \& ISO Diff}
+This archival workspace provides full Scarlet Book inspection and non-destructive maintenance:
+\begin{itemize}
+  \item \textbf{ISO Inspector \& Integrity Verifier:} Displays Scarlet Book version, sector size (\code{2,048 B} vs.\ \code{2,064 B}), DST vs.\ Plain DSD bitrate, area/track LSN map, frame integrity verification, and \code{info.txt} report export.
+  \item \textbf{Streaming Shrink / Re-Author:} Compress Plain DSD ISOs losslessly with DST ($\sim$50\% smaller) or strip either the Stereo or Multichannel layer while preserving metadata, using bounded-RAM chunked streaming (\code{8} quanta $\approx 13.65\text{ s}$ per chunk) with live percentage, speed, and ETA plus optional \textbf{Auto-Verify} and report export.
+  \item \textbf{Single-Pass 2,064\,B $\rightarrow$ 2,048\,B Stripper:} Removes raw 12-byte DVD headers and 4-byte trailing EDC fields in a single native C pass while optionally verifying every sector's CRC-32 EDC checksum.
+  \item \textbf{In-Place Metadata \& Artwork Editor:} Edit disc/track Scarlet Book text (\code{ISRC}, Songwriter, Arranger, Publisher, Copyright) directly inside the ISO. Includes a \textbf{56$\times$56 cover art preview thumbnail}, image dimensions/size readout, one-click \textbf{Optimize} ($\le 1400\text{ px}$), and drag-and-drop support (Windows \code{windnd}).
+  \item \textbf{ISO-to-ISO Diff / Bit-Exact Verification (\code{Compare\ldots}):} Opens \code{IsoDiffDialog} to compare any two SACD ISOs (for instance, original Plain DSD vs.\ DST-shrunk ISO, or pre- vs.\ post-metadata-edit) across sector layout, disc metadata, and per-track canonical MSB-first DSD \textbf{SHA-256} hashes, displaying a clear verdict badge (\emph{BIT-EXACT MATCH (100\% LOSSLESS)} or mismatch details) and exporting a text diff report.
+\end{itemize}
+
+\section{Batch Queue, Checkpoints, DR Meter \& Watch Folder}
+\begin{itemize}
+  \item \textbf{Job Types:} Queue \code{+ Album} (author), \code{+ Multi-Album} (scan parent directory), \code{+ Extract ISOs}, \code{+ Shrink ISOs}, \code{+ 2064$\rightarrow$2048}, \code{+ DSD128+} (transcode), and \code{+ DR Meter}.
+  \item \textbf{Atomic Checkpointing \& Resume:} \textbf{Save Queue\ldots} writes an atomic \code{.sacdbatch} JSON checkpoint (preserving completed status; \code{Running...} resets to \code{Pending}). \textbf{Load Queue\ldots} accepts both versioned checkpoints and legacy JSON lists and automatically skips completed jobs when resumed.
+  \item \textbf{Batch TT-DR14 Meter:} Analyzes queued album folders, multi-album parent folders, or SACD ISOs and exports a detailed \code{.txt} report containing overall album DR, per-track DR, \textbf{per-channel L/R DR}, and \textbf{Left/Right peak dBFS}.
+  \item \textbf{Watch Folder:} Automatically monitors a drop folder and enqueues newly completed album folders or ISOs for unattended execution.
+\end{itemize}
+
+\section{Expert Workspace: DSD Transcoder}
+Accessible from the Expert Workspace tab (\code{$\rightleftarrows$ DSD Transcoder}), this dedicated queue converts DSD128/256/512 and hi-res PCM (including HDCD and Pre-Emphasis sources) into SACD-compliant \textbf{DSD64} (\code{.dsf} or \code{.wv}) or \textbf{Red Book Audio CD (16-bit / 44.1\kHz{} + CUE)}. Includes album-wide gain headroom (e.g.\ \code{-6 dB (SACD Ref)}), disk-space pre-checks before CD export, and a one-click \textbf{Send to Burn Disc} button.
+
+\section{Direct Disc Burning (\code{Burn Disc\ldots})}
+Available from the sidebar (\code{Burn Disc\ldots}) as well as after ISO builds and CD exports, the burner supports two Disc-At-Once (DAO) workflows with \textbf{zero bundled binaries}:
+\begin{itemize}
+  \item \textbf{SACD-R Image (\code{.iso}):} Validates capacity against single-layer DVD-R/DVD+R (\code{4.7 GB / 4.38 GiB}) and dual-layer DVD+R DL (\code{8.5 GB / 7.96 GiB}).
+  \item \textbf{Red Book Audio CD (\code{.cue} / WAV folder):} Validates length against nominal 74:00 (\code{333,000} sectors) and maximum 80:00 (\code{360,000} sectors) CD-R limits.
+  \item \textbf{Controls:} Write speed (\code{Auto}, \code{2x}, \code{4x}, \code{8x}), \textbf{Finalize Disc (DAO)} (required for standalone SACD/CD players), optional post-burn verification, and auto-eject.
+  \item \textbf{Native Backends:} Windows \textbf{IMAPI2 COM} via PowerShell (\code{MsftDiscMaster2} / \code{MsftDiscFormat2Data} / \code{MsftDiscFormat2TrackAtOnce}); Linux \code{growisofs} (DVD) and \code{cdrdao}/\code{wodim} (Audio CD); macOS \code{hdiutil}/\code{drutil}.
+\end{itemize}
+
+\section{Audition Player \& Ultrasonic Spectrum Analyzer}
+A thread-safe \textbf{global single-instance player} prevents overlapping audio streams across tabs, tracks, or rapid restarts.
+\begin{itemize}
+  \item \textbf{Output Modes (Windows \code{audio\_out.c}):} WASAPI Shared, WASAPI Exclusive (bit-exact PCM 24-in-32 / 24-packed), \textbf{WASAPI DoP v1.1} (bit-exact DSD over PCM with unity volume lock), and native 64-bit \textbf{ASIO v2.x}.
+  \item \textbf{A/B Auditioning (Expert):} Compare processed mastering output directly against the raw source.
+  \item \textbf{Spectrum \& Waveform Dialog:} Visualizes high-resolution ultrasonic DSD noise shaping, PCM/DSD waveforms, and optional SDM curve overlays for comparing modulator profiles.
+\end{itemize}
+
+% ===========================================================================
+% CHAPTER 4: CLI REFERENCE
+% ===========================================================================
+\chapter{Command-Line Interface (CLI) Reference}
+
+Every core capability in SACD Studio can be scripted via \code{main.py}.
+
+\section{Subcommand Overview}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Command} & \textbf{Description} \\
+\midrule
+\code{main.py -o out.iso [inputs...]} & Author a Scarlet Book SACD ISO (default command) \\
+\code{main.py extract album.iso -o dir} & Extract ISO tracks to DSD/PCM/DXD/\code{cd\_redbook} \\
+\code{main.py inspect album.iso} & Inspect layout, verify integrity, hash fingerprints, LUFS, report \\
+\code{main.py shrink in.iso -o out.iso} & Re-author / DST-compress / strip stereo or multichannel area \\
+\code{main.py edit-meta album.iso} & Patch Scarlet Book metadata in place \\
+\code{main.py clean2048 raw.iso -o clean.iso} & Strip 2,064\,B raw sectors to 2,048\,B (with EDC check) \\
+\code{main.py transcode in -o out} & Transcode DSD128+/PCM to DSD64 (\code{.dsf} / \code{.wv}) \\
+\code{main.py cd-export in -o dir} & Export ISO/DSD/PCM directly to Red Book CD 16b/44.1k + CUE \\
+\code{main.py analyze file} & Render spectrum/waveform PNG (with optional \code{--overlay-sdm}) \\
+\code{main.py lookup} & Search MusicBrainz release metadata \\
+\code{main.py watch dir} & Watch folder automation (\code{--once --dry-run} supported) \\
+\code{main.py check-tools} & Print diagnostics for native libraries and external CLI binaries \\
+\bottomrule
+\end{tabular}
+\caption{CLI subcommands available in \code{main.py}.}
+\end{table}
+
+\section{Common CLI Recipes}
+
+\textbf{Author a mastering-grade Dual-Area or DST-compressed ISO:}
+\begin{lstlisting}[language=bashcmd]
+python main.py -o master.iso --dst --sdm-order 8th --sdm-dither shaped \
+  --dsd-preset archival --pre-sdm-limiter sacd_safe --hdcd auto \
+  --deemphasis auto --lufs-mode album track01.flac track02.flac
+\end{lstlisting}
+
+\textbf{Author a hybrid 2.0 + 5.1 ISO from multichannel FLAC with automatic BS.775 downmix:}
+\begin{lstlisting}[language=bashcmd]
+python main.py -o hybrid.iso --auto-downmix mch_51.flac
+\end{lstlisting}
+
+\textbf{Lossless ISO-to-ISO compilation from existing discs:}
+\begin{lstlisting}[language=bashcmd]
+python main.py -o compilation.iso source1.iso source2.iso
+\end{lstlisting}
+
+\textbf{Extract to DXD (352.8\kHz) with +6\dB{} gain, BS.775 downmix, and DC block:}
+\begin{lstlisting}[language=bashcmd]
+python main.py extract album.iso -o ./dxd_out --format dxd \
+  --gain 6 --downmix bs775 --dc-block --workers 0
+\end{lstlisting}
+
+\textbf{Extract to Red Book Audio CD (16-bit / 44.1\kHz{} + CUE) with noise-shaped TPDF:}
+\begin{lstlisting}[language=bashcmd]
+python main.py cd-export album.iso -o ./audio_cd \
+  --gain 6 --dither tpdf_shaped --clip-guard auto_safe
+\end{lstlisting}
+
+\textbf{Verify integrity, canonical DSD fingerprints, loudness, and write report:}
+\begin{lstlisting}[language=bashcmd]
+python main.py inspect album.iso --verify --fingerprints --loudness --report info.txt
+\end{lstlisting}
+
+\textbf{Transcode DSD128/256 to DSD64 with 8th-order CLANS:}
+\begin{lstlisting}[language=bashcmd]
+python main.py transcode dsd128.dsf -o dsd64.dsf \
+  --sdm-order 8th --sdm-dither tpdf --dsd-preset archival
+\end{lstlisting}
+
+\section{Custom CRFB Modulator JSON Profile Schema}
+Custom modulator orders from \textbf{3 to 8} can be loaded via the GUI or \code{--sdm-order custom}. Every profile JSON specifies feedforward/feedback weights \code{c} (length = \code{order}), local resonator weights \code{g} (length = $\lfloor \text{order}/2 \rfloor$), and state clamp limit:
+\begin{lstlisting}[language=bashcmd]
+{
+  "name": "Custom 7th Low-Hinf",
+  "order": 7,
+  "c": [0.00000281, 0.00006558, 0.00083172, 0.00674954,
+        0.04109238, 0.17595635, 0.53399579],
+  "g": [0.00022916, 0.00114501, 0.00218555],
+  "clamp": 3.5
+}
+\end{lstlisting}
+
+% ===========================================================================
+% CHAPTER 5: AUDIOPHILE INTERNALS --- THE COMPLETE AUDIO PIPELINE
+% ===========================================================================
+\chapter{Inside the Audio Pipeline: An Audiophile's Deep Dive}
+
+This chapter documents the exact mathematical, algorithmic, and systems-level implementation of SACD Studio's internal audio engine, referencing the exact source modules so diehard audiophiles and DSP engineers can audit every single operation from input sample to optical sector or DAC pin.
+
+\section{End-to-End Architecture Overview}
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+  node distance=0.45cm and 0.45cm,
+  stage/.style={draw=accentdark,fill=softblue,rounded corners=3pt,
+                minimum width=2.85cm,minimum height=1.15cm,
+                font=\scriptsize\bfseries,align=center,text=accentdark},
+  cbox/.style={draw=okborder,fill=oktint,rounded corners=3pt,
+               minimum width=2.85cm,minimum height=1.15cm,
+               font=\scriptsize\bfseries,align=center,text=black},
+  store/.style={draw=warnborder,fill=warntint,rounded corners=3pt,
+                minimum width=2.85cm,minimum height=1.05cm,
+                font=\scriptsize\bfseries,align=center,text=black},
+  arr/.style={-{Stealth[length=2.2mm]},thick,accentdark}
+]
+  % Row 1
+  \node[stage] (s1) {1. Input Decode\\{\normalfont\tiny FFmpeg Async Prefetch}\\{\normalfont\tiny HDCD Gate / De-Emph}};
+  \node[stage,right=of s1] (s2) {2. Pre-SDM Master\\{\normalfont\tiny -6 dB Ref / Target LUFS}\\{\normalfont\tiny Limiter / tanh Clipper}};
+  \node[stage,right=of s2] (s3) {3. SoXR $\rightarrow$ 352.8 kHz\\{\normalfont\tiny 20 / 28 / 33-bit Prec.}\\{\normalfont\tiny BS.775 Downmix (opt.)}};
+  % Row 2 (C Engine)
+  \node[cbox,below=0.65cm of s3] (s4) {4. AVX2 8$\times$ FIR\\{\normalfont\tiny 352.8 kHz $\rightarrow$ 2.8224 MHz}\\{\normalfont\tiny 256$\times$8 L1-Cache Block}};
+  \node[cbox,left=of s4] (s5) {5. CRFB / CLANS SDM\\{\normalfont\tiny 5th / 7th / 8th + FTZ/DAZ}\\{\normalfont\tiny TPDF / Shaped Dither}};
+  \node[cbox,left=of s5] (s6) {6. Bit/Sector Pack\\{\normalfont\tiny C Interleave + 3-in-14}\\{\normalfont\tiny or Chunked DST (cladst)}};
+  % Row 3 (Verification / Outputs)
+  \node[store,below=0.65cm of s6] (s7) {7. Scarlet Book ISO\\{\normalfont\tiny LSN 510 MTOC $\times$3}\\{\normalfont\tiny LSN 544 ATOC + Audio}};
+  \node[store,right=of s7] (s8) {8. Verify \& Diff\\{\normalfont\tiny Canonical DSD SHA-256}\\{\normalfont\tiny EDC 0x80000011}};
+  \node[store,right=of s8] (s9) {9. Downstream Output\\{\normalfont\tiny DoP v1.1 / ASIO}\\{\normalfont\tiny or Red Book CD 16b/44.1k}};
+
+  \draw[arr] (s1) -- (s2);
+  \draw[arr] (s2) -- (s3);
+  \draw[arr] (s3) -- (s4);
+  \draw[arr] (s4) -- (s5);
+  \draw[arr] (s5) -- (s6);
+  \draw[arr] (s6) -- (s7);
+  \draw[arr] (s7) -- (s8);
+  \draw[arr] (s8) -- (s9);
+\end{tikzpicture}
+\caption{Complete internal signal flow of SACD Studio. Green stages execute inside the fused native C engine (\code{sdm5.c}); amber stages represent archival media, verification, and bit-exact delivery.}
+\end{figure}
+
+% ---------------------------------------------------------------------------
+\section{Stage 1: Headroom, Pre-SDM Conditioning \& Classic Recovery}
+
+\subsection{Why \code{-6 dB} Is the SACD PCM Reference Level}
+A 1-bit sigma-delta modulator cannot be driven safely to $\pm 1.0$ (0\dBFS{} PCM): as the input amplitude approaches full scale, the loop's quantizer spends long consecutive runs outputting exclusively $+1$ or $-1$ (slope overload), raising noise floor drastically and risking loop instability.
+
+Per Scarlet Book mastering convention, \textbf{0\,dB SACD} corresponds to \textbf{50\% modulation index} ($x = \pm 0.5$), which is exactly:
+\[
+  20 \log_{10}(0.5) = -6.0206\dB{} \approx -6\dBFS.
+\]
+Consequently, SACD Studio defaults PCM authoring to \code{-6 dB (PCM SACD Ref)}, and hard-clamps the modulator input to $x \in [-0.5, +0.5]$ inside \code{sdm5.c} only as a final mathematical guard against runaway states. Conversely, when extracting SACD $\rightarrow$ PCM, a selectable \code{+6 dB} boost restores commercial PCM loudness parity.
+
+\subsection{IEC 60908 CD Pre-Emphasis / De-Emphasis (\code{mastering.py})}
+Early Red Book CDs and certain archival transfers were mastered with high-frequency pre-emphasis ($\tau_1 = 50\us$, $\tau_2 = 15\us$; roughly $+10\dB$ boost at $20\kHz$). SACD Studio detects CUE \code{FLAGS PRE} and applies the exact continuous-to-discrete bilinear transform of:
+\[
+  H(s) = \frac{1 + s\tau_2}{1 + s\tau_1}, \qquad \tau_1 = 50\us,\quad \tau_2 = 15\us.
+\]
+Setting $k = 2 f_s$ (default $f_s = 352{,}800\text{ Hz}$), the normalized 1st-order IIR coefficients ($a_0 = 1$) are:
+\[
+  \tilde{a}_0 = 1 + k\tau_1,\qquad
+  b_0 = \frac{1 + k\tau_2}{\tilde{a}_0},\qquad
+  b_1 = \frac{1 - k\tau_2}{\tilde{a}_0},\qquad
+  a_1 = \frac{1 - k\tau_1}{\tilde{a}_0},
+\]
+implementing the Direct-Form difference equation:
+\[
+  y[n] = b_0 x[n] + b_1 x[n-1] - a_1 y[n-1].
+\]
+In Python (\code{apply\_deemphasis\_pcm}), this runs in \textbf{block-BLAS vectorized \code{float64}} using 512-sample lower-triangular impulse-response matrices $M_{ij} = (-a_1)^{i-j}$ ($i \ge j$), carrying the decaying pole state across block boundaries with zero Python sample loops. For FFmpeg pipelines it emits the identical \code{biquad=b0=...:b1=...:b2=0:a0=1:a1=...:a2=0} filtergraph.
+
+\subsection{HDCD 16-Bit Auto-Decode Gate (\code{probe\_hdcd\_source})}
+Pacific Microsonics HDCD embeds control bits in the LSB of 16-bit / 44.1\kHz{} stereo PCM. Blindly passing 24-bit or non-44.1\kHz{} sources into FFmpeg's \code{hdcd} filter causes truncation and false $-6\dB$ attenuation. Therefore, \code{probe\_hdcd\_source} enforces a strict eligibility gate:
+\begin{itemize}
+  \item Rejects any DSD codec, any sample rate $\ne 44{,}100\text{ Hz}$, any channel count $\ne 2$, and any bit depth other than 16-bit (\code{s16}/\code{s16p} or \code{bits\_per\_raw\_sample == 16}).
+  \item In \code{auto} mode, probes the first 20\,seconds via \code{hdcd=disable\_autoconvert=0} and inserts the decoder only when \code{HDCD detected: yes} is reported.
+\end{itemize}
+
+\subsection{EBU R128 Target LUFS Normalization}
+Target loudness normalization computes a purely \textbf{linear scalar gain shift} $\Delta G = \mathrm{clip}(L_{\text{target}} - L_{\text{meas}}, -24, +24)\dB$ (skipping digital silence below $-69.5\text{ LUFS}$). In \textbf{Album Mode}, one shared $\Delta G$ is applied to every track so inter-track dynamic relationships remain intact.
+
+\subsection{Pre-SDM Peak Conditioning: Lookahead Limiter \& \code{tanh} Soft-Clipper}
+Operating directly at \textbf{352.8\kHz} prior to 8$\times$ upsampling prevents inter-sample bursts from pushing the modulator into instability:
+\begin{itemize}
+  \item \textbf{\code{tanh} Soft-Clipper (\code{soft\_clip}):} Linear below $t = \text{knee} \cdot C$ ($\text{knee} = 0.80$, ceiling $C = -0.5\dBFS$); smoothly saturates above via:
+  \[
+    y = \operatorname{sgn}(x)\left[t + (C - t)\tanh\!\left(\frac{|x| - t}{C - t}\right)\right], \qquad |x| > t.
+  \]
+  \item \textbf{Multichannel-Linked Lookahead Limiter (\code{limiter} / \code{sacd\_safe}):} Ceiling $-1.0\dBFS$ (\code{limiter}) or $-3.0\dBFS$ (\code{sacd\_safe}), lookahead $1.5\text{ ms}$, release $60\text{ ms}$. Uses a single linked envelope across all channels ($\max_c |x_c[n]|$) so stereo and surround imaging never shifts. Forward window maxima are computed in exact $\mathcal{O}(N)$ time via the \textbf{Van Herk suffix/prefix max algorithm}, smoothed at a $\sim 2\kHz$ ($0.5\text{ ms}$) control rate with exponential attack/release, and bounded by an instantaneous safety ceiling.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Stage 2: Resampling \& AVX2/FMA 8\texorpdfstring{$\times$}{x} Polyphase FIR}
+
+PCM sources are first resampled to the DXD intermediate rate of \textbf{352.8\kHz} ($f_s^{\text{DSD64}} / 8$) using \code{libsoxr} (when available in FFmpeg) or \code{aresample}, then upsampled 8$\times$ to \textbf{2.8224\MHz} inside native C (\code{sdm5.c}).
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Preset} & \code{half\_taps} & \textbf{Window / $\beta$} & \textbf{SoXR Precision} & \textbf{Polyphase Branch Stride} \\
+\midrule
+\code{fast}     & 8  & Blackman          & 20-bit & $2(8)+1 = 17$ taps/phase ($129$ total) \\
+\code{balanced} & 16 & Kaiser ($\beta=9$)  & 28-bit & $2(16)+1 = 33$ taps/phase ($257$ total) \\
+\code{archival} & 32 & Kaiser ($\beta=12$) & 33-bit & $2(32)+1 = 65$ taps/phase ($513$ total) \\
+\bottomrule
+\end{tabular}
+\caption{Exact resampling and 8$\times$ polyphase FIR parameters from \code{DSD\_PRESETS} (\code{dsd\_reader.py}).}
+\end{table}
+
+\subsection{Polyphase Decomposition \& Runtime AVX2/FMA Dispatch}
+A prototype zero-phase windowed-sinc filter of length $N_{\text{taps}} = 16 \cdot \text{half\_taps} + 1$ is split into 8 polyphase branches $b_p$ ($p = 0,\dots,7$), each individually normalized to unity DC gain ($\sum_j b_p[j] = 1$) and stored reversed in a contiguous row-major \code{float64} matrix.
+
+At runtime on x86\_64, \code{sdm\_cpu\_has\_avx2\_fma()} queries \code{\_\_builtin\_cpu\_supports("avx2")} and \code{"fma"} once and caches the result:
+\begin{itemize}
+  \item \textbf{AVX2/FMA Path (\code{sdm\_polyphase\_upsample\_8x\_avx2}):} Processes \textbf{4 input frames in parallel} using 256-bit \code{\_\_m256d} registers across 8 independent accumulators (\code{a0..a7}) with fused multiply-add (\code{\_mm256\_fmadd\_pd}), transposes the $8 \times 4$ output block into 32 interleaved \code{float64} samples, and uses \code{restrict} pointers to eliminate aliasing reloads.
+  \item \textbf{Scalar Fallback:} Automatically handles non-AVX2 CPUs, ARM64, and tail frames ($<4$ remaining).
+\end{itemize}
+
+\subsection{Fused L1-Cache-Resident Upsample + Modulate}
+In single-threaded-per-channel mode, SACD Studio avoids materializing gigabytes of upsampled \code{float64} PCM in RAM. Instead, \code{sdm\_upsample8x\_and\_modulate} loops in \textbf{256-input-sample tiles}:
+\[
+  256 \times 8 \times 8\text{ bytes} = 16{,}384\text{ bytes (16 KiB)},
+\]
+which stays completely resident inside the CPU's L1 data cache while feeding straight into the CRFB modulator and emitting \textbf{256 packed MSB-first DSD bytes} per tile.
+
+% ---------------------------------------------------------------------------
+\section{Stage 3: Multi-Order CRFB Sigma-Delta Modulation (\code{sdm5.c})}
+
+SACD Studio implements a family of \textbf{Cascade of Resonators with Feedback (CRFB)} 1-bit sigma-delta modulators running entirely in \code{double} (\code{float64}) precision at $f_s = 2{,}822{,}400\text{ Hz}$ ($\text{OSR} = 64$ relative to a $44.1\kHz$ baseband).
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[
+  node distance=0.4cm and 0.6cm,
+  sum/.style={draw=accentdark,circle,inner sep=1.2pt,font=\scriptsize\bfseries,fill=white},
+  integ/.style={draw=accentblue,fill=softblue,rounded corners=2pt,minimum width=1.15cm,minimum height=0.65cm,font=\scriptsize},
+  quant/.style={draw=okborder,fill=oktint,rounded corners=2pt,minimum width=1.1cm,minimum height=0.75cm,font=\scriptsize\bfseries,align=center},
+  arr/.style={-{Stealth[length=1.8mm]},thick,accentdark}
+]
+  \node[font=\scriptsize\bfseries] (x) {$x[n]$};
+  \node[sum,right=0.65cm of x] (s0) {$+$};
+  \node[integ,right=0.55cm of s0] (i0) {$\frac{z^{-1}}{1-z^{-1}}$\\[-1pt]{\tiny $s_0$}};
+  \node[integ,right=0.55cm of i0] (i1) {$\frac{z^{-1}}{1-z^{-1}}$\\[-1pt]{\tiny $s_1$}};
+  \node[font=\scriptsize,right=0.4cm of i1] (dots) {$\cdots$};
+  \node[integ,right=0.4cm of dots] (il) {$\frac{z^{-1}}{1-z^{-1}}$\\[-1pt]{\tiny $s_{N-1}$}};
+  \node[sum,right=0.6cm of il] (sq) {$+$};
+  \node[quant,right=0.5cm of sq] (q) {1-bit\\$\pm 1$};
+  \node[font=\scriptsize\bfseries,right=0.55cm of q] (y) {$y[n]$};
+
+  % Dither & feedforward
+  \node[font=\scriptsize,above=0.48cm of sq] (dith) {$d[n]$ (TPDF)};
+  \node[font=\scriptsize,below=0.85cm of i1] (err) {$e[n] = x[n] - y[n]$ (scaled by $c_k$)};
+
+  \draw[arr] (x) -- (s0);
+  \draw[arr] (s0) -- (i0);
+  \draw[arr] (i0) -- (i1);
+  \draw[arr] (i1) -- (dots);
+  \draw[arr] (dots) -- (il);
+  \draw[arr] (il) -- (sq);
+  \draw[arr] (dith) -- (sq);
+  \draw[arr] (sq) -- (q);
+  \draw[arr] (q) -- (y);
+
+  % Direct input feedforward x[n] to quantizer
+  \draw[arr,dashed,accentblue] (x.north) -- ++(0,0.95) -| (sq.north west);
+
+  % Local resonator feedback -g0
+  \draw[arr,warnborder] (i1.north) -- ++(0,0.32) -| node[pos=0.25,above,font=\tiny]{$-g_0$} (s0.north);
+
+  % Error feedback bus
+  \draw[arr,okborder] (q.south) |- (err.east);
+  \draw[arr,okborder] (err.west) -| node[pos=0.25,below,font=\tiny]{$c_0 e$} (s0.south);
+  \draw[arr,okborder] (err.north) -- node[right,font=\tiny]{$c_1 e$} (i1.south);
+  \draw[arr,okborder] (err.east) -| node[pos=0.75,right,font=\tiny]{$c_{N-1} e$} (il.south);
+\end{tikzpicture}
+\caption{Conceptual CRFB modulator topology implemented in \code{sdm5.c}. Local negative feedback ($-g_j$) moves pairs of Noise Transfer Function (NTF) zeros across the audio band (0--22\kHz) to deepen audible dynamic range.}
+\end{figure}
+
+\subsection{State-Space Equations \& Stability Guard}
+For each 1-bit sample $n$ (packed MSB-first into bytes, bit~7 down to bit~0):
+\begin{align}
+  x &= \operatorname{clip}(x_{\text{in}}[n],\, -0.5,\, +0.5), \\
+  y &= \begin{cases} +1 & \text{if } s_{N-1} + x + d[n] \ge 0, \\ -1 & \text{otherwise,} \end{cases} \\
+  e &= x - y, \\
+  s_k' &= s_k + c_k e + s'_{k-1} - g_j s_{k+1} \quad (\text{with } s'_{-1} \equiv 0,\; -g_j s_{k+1}\text{ on resonator pairs}).
+\end{align}
+Notice the updated state $s'_{k-1}$ feeds directly into stage $k$ (delay-free CRFB cascade). If the final integrator magnitude exceeds the profile clamp ($|s'_{N-1}| > L_{\text{clamp}}$), all integrator states are halved ($s'_k \leftarrow 0.5\,s'_k$) to prevent catastrophic divergence during extreme transients while recovering rapidly.
+
+\subsection{Exact Built-In Modulator Coefficients}
+All constants below are reproduced verbatim from \code{sacd\_studio/dsp/sdm5.c} and \code{BUILTIN\_SDM\_PROFILES}:
+
+\begin{table}[h!]
+\centering
+\scriptsize
+\begin{tabular}{@{}lccc>{\raggedright\arraybackslash}p{7.8cm}@{}}
+\toprule
+\textbf{Profile} & \textbf{Order} & $H_\infty$ & \textbf{Clamp} & \textbf{Exact Coefficients (\code{c}, \code{g})} \\
+\midrule
+\code{5th CRFB} & 5 & $\sim 1.56$ & $4.0$ &
+\code{c}: 0.000816, 0.00912, 0.0558, 0.218, 0.595 \newline
+\code{g}: 0.00066, 0.00215 \\[4pt]
+\code{5th Gentle} & 5 & $\sim 1.370$ & $3.5$ &
+\code{c}: 0.0001940, 0.0030694, 0.0241873, 0.1319137, 0.4682345 \newline
+\code{g}: 0.0005464, 0.0018845 \\[4pt]
+\code{7th Mastering} & 7 & $\sim 1.464$ & $3.5$ &
+\code{c}: 2.81e-6, 6.558e-5, 8.3172e-4, 6.74954e-3, 0.04109238, 0.17595635, 0.53399579 \newline
+\code{g}: 2.2916e-4, 1.14501e-3, 2.18555e-3 (resonators $\approx$ 6.8 / 15.2 / 21.0\kHz) \\[4pt]
+\code{8th CLANS} & 8 & $\sim 1.448$ & $3.5$ &
+\code{c}: 1.2960354127e-7, 4.3078234562e-6, 6.9114541284e-5, 7.9112636767e-4, 6.2300438250e-3, 3.8355601561e-2, 1.6841480516e-1, 5.2421497682e-1 \newline
+\code{g}: 7.1562781618e-5, 5.1558977102e-4, 1.2685764898e-3, 1.9425968174e-3 \\
+\bottomrule
+\end{tabular}
+\caption{Exact CRFB and CLANS modulator profiles compiled into \code{sdm5.c}.}
+\end{table}
+
+\begin{specbox}[Why Choose 5th Gentle vs.\ 7th CRFB vs.\ 8th CLANS?]
+Lower out-of-band gain ($H_\infty \approx 1.37$ in \code{5th Gentle}) yields softer ultrasonic noise growth and exceptional stability on wide-dynamic acoustic/classical recordings. Higher orders (\code{7th Mastering}, \code{8th CLANS}) place 3 or 4 resonator notch pairs across the audible spectrum, pushing quantization noise steeply above 24\kHz{} for ultra-deep SNR inside 20\,Hz--20\kHz{}---ideal for modern mastering, electronic, jazz, and archival rock transfers.
+\end{specbox}
+
+\subsection{Dithering \& Hardware Denormal Protection (FTZ/DAZ)}
+A fast deterministic \code{xorshift32} PRNG generates quantizer dither $d[n]$ to linearize low-level quantization and suppress idle limit-cycle tones:
+\begin{itemize}
+  \item \textbf{TPDF (mode 0):} $d[n] = (r_1 - r_2) \times 0.0008$ with $r_1, r_2 \sim U[0,1)$.
+  \item \textbf{RPDF (mode 1):} $d[n] = (r_1 - 0.5) \times 0.0012$.
+  \item \textbf{Shaped TPDF (mode 2):} 1st-order high-pass filtered TPDF: $d[n] = 0.7\,(\text{tpdf}[n] - \text{tpdf}[n-1])$.
+  \item \textbf{None (mode 3):} $d[n] = 0$.
+\end{itemize}
+On entry to every C modulation and FIR function, SACD Studio saves the floating-point control register and enables \textbf{Flush-To-Zero (FTZ)} and \textbf{Denormals-Are-Zero (DAZ)} (via \code{MXCSR} on x86/x64 or \code{FPCR} bit~24 on AArch64), restoring the previous state on exit. This eliminates 10$\times$--100$\times$ microcode slowdowns during quiet tails and digital silence.
+
+\subsection{Multi-Core Overlap-Warmed Slicing \& Async FFmpeg Prefetch}
+Because a sigma-delta modulator is stateful (recursive feedback), naive time-chunk parallelization causes clicks at slice borders. In \code{iter\_pcm\_modulated\_dsd\_chunks}, SACD Studio solves this with:
+\begin{itemize}
+  \item \textbf{Async FFmpeg Prefetch:} A dedicated background thread decodes the next PCM chunk while worker threads modulate the current chunk.
+  \item \textbf{Overlap-Warmed Time Slicing:} Long stereo/single-track streams are partitioned across CPU cores with a \textbf{1.0-second warm-up prefix} (\code{352,800} frames at 352.8\kHz) plus a \textbf{32-sample FIR lookahead}. Each worker runs its modulator through the prefix to converge internal integrator states identically, discards the prefix bytes, and emits only exact sample-aligned DSD frames.
+\end{itemize}
+
+% ---------------------------------------------------------------------------
+\section{Stage 4: Scarlet Book Disc Geometry, 3-in-14 Packing \& DST}
+
+\subsection{Bit Ordering \& Native Interleaving}
+DSF stores 1-bit DSD \textbf{LSB-first} in 4,096-byte planar channel blocks; Scarlet Book ISOs and DSDIFF (\code{.dff}) store DSD \textbf{MSB-first}. SACD Studio converts bit order via a precomputed 256-entry lookup table (\code{\_BIT\_REV}) and interleaves/de-interleaves planar channels in native C (\code{sdm\_interleave\_bytes}, \code{sdm\_deinterleave\_bytes}) with unrolled fast paths for 2-channel and 6-channel streams.
+
+\subsection{Scarlet Book ISO LSN Sector Map (\code{sacd\_builder.py})}
+Each sector is \code{2,048 bytes}. One DSD64 frame lasts $1/75\text{ s}$ and contains:
+\[
+  \frac{2{,}822{,}400}{8 \times 75} = 4{,}704\text{ bytes/channel/frame}
+  \quad\Longrightarrow\quad
+  9{,}408\text{ B (Stereo 2.0) or } 28{,}224\text{ B (5.1 MCH)}.
+\]
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{LSN Range} & \textbf{Count} & \textbf{Contents} \\
+\midrule
+\code{0 -- 15}     & 16 & ISO-9660 System Area (zeros) \\
+\code{16}          & 1  & ISO-9660 Primary Volume Descriptor (PVD) \\
+\code{17}          & 1  & ISO-9660 Volume Descriptor Set Terminator \\
+\code{18 -- 509}   & 492 & Zero padding \\
+\code{510 -- 539}  & 30 & \textbf{3 redundant Master TOC copies} (10 sectors each: \code{SACDMTOC}, \\
+                   &    & \code{SACDText}, 7$\times$ empty \code{SACDText}, \code{SACD\_Man}) \\
+\code{540 -- 543}  & 4  & Zero padding \\
+\code{544 -- \ldots} & $8+$ & \textbf{Area TOC 1:} \code{+0} \code{TWOCHTOC}/\code{MULCHTOC}, \code{+1} \code{TRL1}, \code{+2} \code{TRL2}, \\
+                   &    & \code{+3..4} \code{SACD\_IGL} (ISRC + genre), \code{+5..} \code{SACDTTxt} (titles/credits) \\
+\emph{Audio Area}  & var. & Plain DSD 3-in-14 (stereo), flexible plain (MCH), or DST frames \\
+\emph{Backup TOC}  & $8+$ & \textbf{Area TOC 2} (mirror copy for disc resilience) \\
+\bottomrule
+\end{tabular}
+\caption{Exact Logical Sector Number (LSN) layout authored by \code{sacd\_builder.py}.}
+\end{table}
+
+\subsection{Stereo 3-in-14 Plain DSD Packer (\code{sdm\_pack\_stereo\_3\_in\_14})}
+For uncompressed 2-channel stereo (\code{FRAME\_FORMAT\_DSD\_3\_IN\_14 = 2}), exactly \textbf{3 DSD64 frames} ($3 \times 9{,}408 = 28{,}224\text{ B}$, $1/25\text{ s}$) pack into exactly \textbf{14 sectors} ($14 \times 2{,}048 = 28{,}672\text{ B}$) inside native C:
+\begin{itemize}
+  \item \textbf{Single-packet sectors:} header byte \code{0x24} (frame start) or \code{0x20} (continuation), 16-bit descriptor \code{0x9000 | len} or \code{0x1000 | len}, optional 3-byte MSF timecode (\code{75 fps}), carrying \code{2,016 B} audio payload.
+  \item \textbf{Boundary dual-packet sectors} (sectors \code{+4} and \code{+9}): header byte \code{0x44}, two descriptors (\code{0x1000 | p0} and \code{0x9000 | p1}), MSF timecode for the new frame, splitting Frame~0/1 (\code{1,344 + 672 B}) and Frame~1/2 (\code{672 + 1,344 B}).
+\end{itemize}
+
+\subsection{Bounded-RAM Chunked Lossless DST (\code{dst\_encoder.py})}
+MPEG-4 DST compression via \code{cladst} is strictly lossless (typically $\sim$45--55\% size reduction). To align both DSF block boundaries (\code{4,096 B}) and SACD frame boundaries (\code{4,704 B}) with zero padding distortion, the fundamental alignment quantum is:
+\[
+  Q_{\text{frames}} = \frac{\operatorname{lcm}(4096,\,4704)}{4704} = 128\text{ frames} \approx 1.707\text{ s}.
+\]
+SACD Studio encodes and re-authors DST streams in bounded chunks of \code{DST\_CHUNK\_QUANTA = 8} quanta (\textbf{1,024 frames $\approx$ 13.65\,s}, roughly \textbf{9.2\,MiB} stereo or \textbf{27.5\,MiB} 5.1ch), scheduling at most $\min(\text{workers}, 8)$ parallel chunks in flight and streaming encoded \code{DSTF} payloads directly from temporary DFF files ($\le 32\text{ MB}$ buffered) so RAM stays flat even on full-length multichannel albums.
+
+\subsection{Raw 2,064\,B Sectors \& DVD-ROM EDC CRC-32}
+Raw archival dumps wrap each 2,048\,B sector with a 12-byte DVD header and a 4-byte trailing Error Detection Code (EDC). In \code{sdm5.c}, \code{dvd\_strip\_2064\_to\_2048\_verify} strips headers and optionally verifies all 2,060 bytes per sector in one cache-friendly pass using the standard big-endian table-driven CRC-32 polynomial:
+\[
+  P(x) \longleftrightarrow \texttt{0x80000011u}.
+\]
+
+% ---------------------------------------------------------------------------
+% CHAPTER 5.5: DSD -> RED BOOK CD
+% ---------------------------------------------------------------------------
+\section{Stage 5: DSD \texorpdfstring{$\rightarrow$}{to} Red Book Audio CD Decimation (\code{dsd\_to\_cd.py})}
+
+Direct conversion from DSD64/128/256/512 to Red Book CD (\code{16-bit / 44.1 kHz}) must strip intense ultrasonic sigma-delta quantization noise (peaking above 100\kHz) before decimation so none aliases back into 0--22.05\kHz. SACD Studio executes a pure-\code{float64} multi-stage Kaiser-windowed sinc pipeline ($\beta = 12$ throughout):
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Stage} & \textbf{Rate Transition} & \textbf{Filter Design} & \textbf{Key Property} \\
+\midrule
+Stage 1 (byte-LUT) & $f_s \rightarrow f_s/8$ & 128-tap Kaiser ($\beta=12$, $f_c = 0.0496 f_s$) & Exact $(16 \times 256)$ \code{float64} LUT; $>123\dB$ alias rejection \\
+Intermediate (opt.) & DSD128/256/512 $\rightarrow 352.8\kHz$ & 65 / 97 / 129-tap Kaiser ($f_c = 140\kHz$) & $\div 2$, $\div 4$, or $\div 8$ \\
+BS.775 Downmix & MCH $\rightarrow$ Stereo 2.0 & Exact ITU-R BS.775 matrix (at 352.8\kHz) & Preserves surround balance before final LPF \\
+Stage 2 & $352.8 \rightarrow 88.2\kHz$ ($\div 4$) & 97-tap Kaiser ($\beta=12$, $f_c = 38\kHz$) & Linear phase, stateful chunk tail \\
+Stage 3 & $88.2 \rightarrow 44.1\kHz$ ($\div 2$) & 513-tap Kaiser ($\beta=12$, $f_c = 21\kHz$) & $-121.3\dB$ stopband by $\ge 22.05\kHz$ \\
+\bottomrule
+\end{tabular}
+\caption{Multi-stage \code{float64} linear-phase DSD-to-CD decimation architecture.}
+\end{table}
+
+\textbf{Exact ITU-R BS.775 Downmix Matrices:}
+\begin{itemize}
+  \item \textbf{5.1 (6ch) / 5.0 (5ch):} $L_o = 0.5\,L + \frac{1}{2\sqrt{2}}\,C + \frac{1}{2\sqrt{2}}\,L_s$, \quad $R_o = 0.5\,R + \frac{1}{2\sqrt{2}}\,C + \frac{1}{2\sqrt{2}}\,R_s$ (with $\frac{1}{2\sqrt{2}} \approx 0.35355339$).
+  \item \textbf{Quad (4.0):} $L_o = 0.58578644\,L + 0.41421356\,L_s$, \quad $R_o = 0.58578644\,R + 0.41421356\,R_s$.
+\end{itemize}
+
+\textbf{4$\times$ True Peak Guard \& Red Book Quantization:}
+Before rounding to signed 16-bit PCM, a 4-phase polyphase Kaiser interpolator ($\beta=10$, 129 taps) measures inter-sample true peak and enforces \code{auto\_safe} (proportional scaling to $-0.1\dBFS$), \code{limiter}, \code{soft\_clip}, or \code{off}. The stateful \code{RedBookDitherer} supports \code{none}, flat \code{tpdf} ($[-1, +1]$ LSB), and \code{tpdf\_shaped} (2nd-order error feedback):
+\[
+  x_{\text{fb}}[n] = x[n] - 1.5\,e[n-1] + 0.625\,e[n-2], \qquad y[n] = \operatorname{round}(x_{\text{fb}}[n] + d_{\text{TPDF}}[n]),
+\]
+pushing residual quantization noise energy above 15\kHz. Finally, every track is zero-padded to an exact multiple of \textbf{588 samples} ($1/75\text{ s} = 2{,}352\text{ B}$ stereo 16-bit CD-DA sector) and accompanied by a \code{.cue} sheet populated with \code{SACD-Text} and \code{ISRC} codes.
+
+% ---------------------------------------------------------------------------
+\section{Stage 6: Canonical Fingerprinting, Diff \& DR14 Metrology}
+
+\subsection{Canonical MSB-First DSD SHA-256 Fingerprints}
+Container headers, DSF 4,096\,B padding, and DST compression envelopes differ across files representing the \emph{exact same} audio. SACD Studio computes a \textbf{canonical SHA-256} over the raw MSB-first channel-interleaved DSD bitstream, guaranteeing:
+\[
+  \mathrm{SHA256}(\text{Plain ISO}) = \mathrm{SHA256}(\text{DST ISO}) = \mathrm{SHA256}(\text{DSF}) = \mathrm{SHA256}(\text{DFF}) = \mathrm{SHA256}(\text{WV}).
+\]
+\code{compare\_sacd\_isos} (\code{iso\_diff.py}) runs this check per track while also diffing sector sizes, area counts, disc metadata, titles, performers, and ISRCs---mathematically proving 100\% lossless shrinking or metadata editing.
+
+\subsection{TT-DR14 Dynamic Range \& Per-Channel L/R Peaks (\code{loudness.py})}
+For each channel $c$ partitioned into 3-second blocks $b_i$:
+\begin{equation}
+  \mathrm{RMS}_i = \sqrt{\frac{2}{|b_i|} \sum_{n \in b_i} x_c[n]^2}, \qquad
+  \mathrm{DR}_c = 20 \log_{10}\!\left(\frac{P_{(2)}}{\sqrt{\frac{1}{K}\sum_{k=1}^{K} \mathrm{RMS}_{(k)}^2}}\right),
+\end{equation}
+where the $\sqrt{2}$ weighting calibrates a full-scale 0\dBFS{} sine wave to $\mathrm{DR0}$, $P_{(2)}$ is the 2nd-highest block peak (suppressing single isolated ticks), and $\mathrm{RMS}_{(k)}$ are the loudest 20\% of blocks ($K = \max(1, \operatorname{round}(0.2 M))$). SACD Studio reports overall track DR, per-channel \textbf{L/R DR}, per-channel \textbf{L/R Peak dBFS}, and global Crest Factor.
+
+% ---------------------------------------------------------------------------
+\section{Stage 7: Bit-Exact Playback Architecture (\code{audio\_out.c})}
+
+On Windows, \code{audio\_out.c} exposes a single-instance global output engine supporting:
+\begin{itemize}
+  \item \textbf{WASAPI Shared:} Convenience playback via the Windows mixer.
+  \item \textbf{WASAPI Exclusive:} Event-driven bit-exact PCM (\code{24-in-32} or packed 24-bit) bypassing the OS mixer.
+  \item \textbf{WASAPI DoP v1.1:} Packs 16 consecutive 1-bit DSD samples per channel inside 24-bit PCM containers prefixed by alternating \code{0x05} / \code{0xFA} marker bytes. Idle fill emits DSD silence bytes (\code{0x69}) with continuous alternating markers to prevent DAC clicks/pops. \textbf{Volume is locked strictly at unity ($1.0$)} because any digital attenuation corrupts the DoP marker bits and breaks DSD lock.
+  \item \textbf{ASIO v2.x:} Dedicated 64-bit COM STA thread with binary-compatible ASIO SDK structures supporting bit-exact PCM and DoP directly to pro-audio drivers.
+\end{itemize}
+
+% ===========================================================================
+% CHAPTER 6: MASTERING RECIPES & TROUBLESHOOTING
+% ===========================================================================
+\chapter{Practical Mastering Recipes \& Troubleshooting}
+
+\section{Recommended Presets by Material}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabular}{@{}p{3.4cm}p{2.3cm}p{2.0cm}p{2.2cm}p{4.3cm}@{}}
+\toprule
+\textbf{Source / Genre} & \textbf{Modulator} & \textbf{Dither} & \textbf{SoXR Preset} & \textbf{Pre-SDM / Notes} \\
+\midrule
+Hot Pop / Rock PCM (0\dBFS) & \code{7th CRFB} or \code{8th CLANS} & \code{TPDF} & \code{Balanced} / \code{Archival} & Keep \code{-6 dB (PCM SACD Ref)}; add \code{SACD-Safe -3 dB} if heavily clipped \\
+Acoustic / Classical / Chamber & \code{5th Gentle} & \code{TPDF} & \code{Archival} & Lower $H_\infty \approx 1.37$; preserves wide dynamic transients cleanly \\
+Vinyl Rip / Analog Tape & \code{7th CRFB} & \code{Shaped TPDF} & \code{Archival} & Enable \code{DC Block} if cartridge/preamp exhibits subsonic offset \\
+1980s Pre-Emphasized CD & \code{7th CRFB} & \code{TPDF} & \code{Balanced} & Enable \code{De-Emphasis (Auto)} + \code{FLAGS PRE} CUE detection \\
+16-bit HDCD Master & \code{7th CRFB} & \code{TPDF} & \code{Archival} & Enable \code{HDCD (Auto)}; strictly safe for 24-bit files \\
+SACD $\rightarrow$ Audio CD & --- & \code{TPDF Shaped} & --- & \code{+6 dB} gain + \code{Auto-Safe} 4$\times$ True Peak clip guard \\
+\bottomrule
+\end{tabular}
+\caption{Starting recipes for common authoring and archival scenarios.}
+\end{table}
+
+\section{Troubleshooting Guide}
+
+\begin{longtable}{@{}p{4.3cm}p{10.5cm}@{}}
+\toprule
+\textbf{Symptom} & \textbf{Diagnosis \& Resolution} \\
+\midrule
+\endhead
+Oversaturated / distorted PCM $\rightarrow$ SACD transfer & Hot 0\dBFS{} master drove the modulator into slope overload. Ensure \textbf{Album Gain} is set to \code{-6 dB (PCM SACD Ref)} (or lower) and optionally enable \code{Pre-SDM Limiter (SACD-Safe -3 dB)}. \\[4pt]
+Slow single-track PCM modulation & Confirm native \code{sdm5} is compiled (\code{python main.py check-tools}). Run \code{python scripts/build\_native.py} to enable AVX2/FMA 8$\times$ FIR and fused C modulation. \\[4pt]
+\code{cladst} not found during DST compression & Run \code{python scripts/fetch\_tools.py} (downloads v0.1.0 with SHA-256 verification into \code{bin/}), or place \code{cladst} on your system \code{PATH}. \\[4pt]
+Low disk space warning before build/shrink/extract & DST and CD export stage temporary files in your OS temp directory as well as the output drive. Free space or relocate \code{TMPDIR} / \code{TEMP} to a larger volume. \\[4pt]
+Extracted FLAC/WAV sounds quiet compared to CDs & Normal: SACDs are mastered $\sim$6\dB{} quieter than 0\dBFS{} PCM. Select \code{+6 dB} gain and \code{Clip Guard (-0.1 dBFS)} during extraction. \\[4pt]
+Windows SmartScreen blocks \code{SACD.Studio.exe} & Unsigned open-source binary. Verify SHA-256 against \code{SACD.Studio.exe.sha256}, then click \textbf{More info $\rightarrow$ Run anyway} or run \code{Unblock-File}. \\[4pt]
+Volume slider does nothing during playback & Expected in \textbf{WASAPI DoP v1.1} mode: volume is hard-locked at unity ($100\%$) to preserve alternating \code{0x05}/\code{0xFA} DSD marker bytes. Use your DAC/preamp analog volume control. \\[4pt]
+Standalone SACD player rejects burned DVD & Confirm the ISO fits within 4.7\,GB DVD-R (or 8.5\,GB DVD+R DL), \textbf{Finalize Disc (DAO)} is enabled, and your player supports SACD-R playback (not all hardware players accept burned media). \\
+\bottomrule
+\end{longtable}
+
+\section{Glossary of Core Terms}
+\begin{description}[style=nextline,leftmargin=1.5cm]
+  \item[\textbf{CLANS}] Closed-Loop Analysis of Noise Shapers---an optimization methodology producing high-order (e.g.\ 8th-order) stable SDM coefficients with controlled $H_\infty$.
+  \item[\textbf{CRFB}] Cascade of Resonators with Feedback---the discrete-time loop topology used throughout \code{sdm5.c}.
+  \item[\textbf{DoP v1.1}] DSD over PCM---a lossless transport encapsulating 16-bit DSD chunks inside 24-bit PCM frames tagged with alternating \code{0x05}/\code{0xFA} headers.
+  \item[\textbf{DSD64}] 1-bit Direct Stream Digital at $64 \times 44.1\kHz{} = 2.8224\MHz$ ($4{,}704\text{ B/ch}$ per $1/75\text{ s}$ frame).
+  \item[\textbf{DST}] Direct Stream Transfer---MPEG-4 lossless entropy/prediction codec used on Scarlet Book SACDs.
+  \item[\textbf{EDC}] Error Detection Code---big-endian 32-bit CRC (polynomial \code{0x80000011}) appended to raw 2,064\,B DVD sectors.
+  \item[\textbf{FTZ / DAZ}] Hardware floating-point flags (\emph{Flush-To-Zero} / \emph{Denormals-Are-Zero}) preventing subnormal performance penalties during silence.
+  \item[\textbf{ISRC}] International Standard Recording Code stored per track in Scarlet Book \code{SACD\_IGL}.
+  \item[\textbf{LSN}] Logical Sector Number---zero-indexed 2,048-byte sector address inside an SACD ISO.
+  \item[\textbf{TPDF}] Triangular Probability Density Function dither---the mathematically optimal decorrelating dither for linearizing quantization error.
+\end{description}
+
+\vspace{1cm}
+\begin{center}
+  {\color{slateborder}\rule{0.6\textwidth}{0.6pt}}\\[6pt]
+  \small\color{mutedtxt}
+  SACD Studio v1.56 Reference Manual --- Built from repository source code.\\
+  \url{https://github.com/zgiachi2005/SACD-Studio} \quad$\bullet$\quad \url{https://ko-fi.com/zgiachi}
+\end{center}
+
+\end{document}

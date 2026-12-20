@@ -9,6 +9,8 @@ from typing import Optional
 
 import customtkinter as ctk
 
+from sacd_studio.core.disk_check import check_disk_space, estimate_extract_bytes
+from sacd_studio.core.progress import ProgressTracker
 from sacd_studio.core.sacd_extractor import (
     DEFAULT_FILENAME_TEMPLATE,
     FILENAME_TEMPLATE_PRESETS,
@@ -575,10 +577,11 @@ class ExtractTabMixin:
         self.btn_ext_cancel.configure(state="normal")
         self.ext_progress.set(0)
 
+        total_dur_sec = sum(max(0.0, float(getattr(t, "duration_sec", 0.0) or 0.0)) for t in area.tracks)
+        tracker = ProgressTracker(audio_duration_sec=total_dur_sec)
+
         def on_prog(step, total, msg):
-            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
-            pct = int(round(frac * 100.0))
-            label = f"{pct}% — {msg}"
+            frac, label = tracker.update(step, total, msg)
             self.after(0, lambda f=frac, m=label: (self.ext_progress.set(f), self.var_ext_status.set(m)))
 
         def worker():
@@ -671,6 +674,12 @@ class ExtractTabMixin:
         workers = self._workers()
         disc = self.ext_disc
 
+        est_out, est_tmp = estimate_extract_bytes(area, tracks, fmt, pcm_rate=pcm_rate)
+        dcheck = check_disk_space(out_dir, est_out, est_tmp)
+        if not dcheck.ok:
+            if not messagebox.askyesno("Low Disk Space Warning", f"{dcheck.message}\n\nContinue extraction anyway?"):
+                return
+
         self.extracting = True
         self.ext_cancel.clear()
         self.btn_ext_scan.configure(state="disabled")
@@ -681,10 +690,11 @@ class ExtractTabMixin:
         self.btn_ext_burn_cd.configure(state="disabled")
         self.ext_progress.set(0)
 
+        total_dur_sec = sum(max(0.0, float(getattr(t, "duration_sec", 0.0) or 0.0)) for t in tracks)
+        tracker = ProgressTracker(audio_duration_sec=total_dur_sec, total_bytes=est_out)
+
         def on_prog(step, total, msg):
-            frac = max(0.0, min(1.0, float(step) / max(1.0, float(total))))
-            pct = int(round(frac * 100.0))
-            label = f"{pct}% — {msg}"
+            frac, label = tracker.update(step, total, msg)
             self.after(0, lambda f=frac, m=label: (self.ext_progress.set(f), self.var_ext_status.set(m)))
 
         def worker():

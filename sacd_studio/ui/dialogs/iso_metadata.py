@@ -116,9 +116,39 @@ class EditIsoMetadataDialog(ctk.CTkToplevel):
         _lbl(4, 0, "Cover Art")
         cov_row = ctk.CTkFrame(disc_card, fg_color="transparent")
         cov_row.grid(row=4, column=1, columnspan=3, sticky="ew", padx=(0, 14), pady=(4, 10))
-        cov_row.columnconfigure(0, weight=1)
-        ctk.CTkEntry(cov_row, textvariable=self.var_cover, placeholder_text="Optional new Cover.jpg/.png saved beside ISO...", height=30, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        ctk.CTkButton(cov_row, text="Browse", width=76, height=30, corner_radius=8, fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._browse_cover).grid(row=0, column=1)
+        cov_row.columnconfigure(1, weight=1)
+        self._cover_ctk_img = None
+        self.lbl_cover_preview = ctk.CTkLabel(
+            cov_row, text="No\nArt", width=56, height=56, corner_radius=8,
+            fg_color=BG_INPUT, text_color=TEXT_DIM, font=ctk.CTkFont(family="Segoe UI", size=10),
+        )
+        self.lbl_cover_preview.grid(row=0, column=0, rowspan=2, padx=(0, 8), sticky="w")
+        ctk.CTkEntry(cov_row, textvariable=self.var_cover, placeholder_text="Drop image here or browse (auto-resized <= 1400 px Cover.jpg)...", height=28, corner_radius=8, fg_color=BG_INPUT, border_color=BORDER, text_color=TEXT_MAIN).grid(row=0, column=1, sticky="ew", padx=(0, 6))
+        ctk.CTkButton(cov_row, text="Browse", width=72, height=28, corner_radius=8, fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._browse_cover).grid(row=0, column=2, padx=(0, 4))
+        ctk.CTkButton(cov_row, text="Optimize", width=76, height=28, corner_radius=8, fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=self._optimize_cover_inplace).grid(row=0, column=3)
+        self.var_cover_info = tk.StringVar(value="Auto-optimized to JPEG <= 1400 px on save.")
+        ctk.CTkLabel(cov_row, textvariable=self.var_cover_info, font=ctk.CTkFont(family="Segoe UI", size=10), text_color=TEXT_DIM, anchor="w").grid(row=1, column=1, columnspan=3, sticky="w", pady=(2, 0))
+        self.var_cover.trace_add("write", lambda *_a: self._refresh_cover_preview())
+        # Optional Windows drag-and-drop onto dialog for cover images
+        try:
+            import windnd
+            def _on_drop(files):
+                for raw in files:
+                    p = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+                    if os.path.isfile(p) and os.path.splitext(p)[1].lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+                        self.after(0, lambda path=p: self.var_cover.set(path))
+                        break
+            windnd.hook_dropfiles(self.lbl_cover_preview, func=_on_drop)
+        except Exception:
+            pass
+        # Pre-load existing adjacent Cover.jpg/.png if present
+        try:
+            from sacd_studio.core.sacd_extractor import find_cover_art_near
+            adj = find_cover_art_near(disc.iso_path)
+            if adj and os.path.isfile(adj):
+                self.var_cover.set(adj)
+        except Exception:
+            pass
 
         # Area & Track Card
         trk_card = ctk.CTkFrame(root, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
@@ -253,6 +283,44 @@ class EditIsoMetadataDialog(ctk.CTkToplevel):
         p = filedialog.askopenfilename(title="Select Cover Art", filetypes=[("Images", "*.jpg *.jpeg *.png *.webp *.bmp"), ("All", "*.*")])
         if p:
             self.var_cover.set(p)
+
+    def _refresh_cover_preview(self):
+        p = self.var_cover.get().strip()
+        if not p or not os.path.isfile(p):
+            self._cover_ctk_img = None
+            self.lbl_cover_preview.configure(image=None, text="No\nArt")
+            self.var_cover_info.set("Auto-optimized to JPEG <= 1400 px on save.")
+            return
+        try:
+            from PIL import Image
+            with Image.open(p) as im:
+                w, h = im.size
+                fmt = str(im.format or "IMG").upper()
+                thumb = im.convert("RGB")
+                thumb.thumbnail((54, 54), Image.Resampling.LANCZOS)
+                self._cover_ctk_img = ctk.CTkImage(light_image=thumb, dark_image=thumb, size=thumb.size)
+            self.lbl_cover_preview.configure(image=self._cover_ctk_img, text="")
+            kb = os.path.getsize(p) / 1024.0
+            note = " (will resize <= 1400 px)" if max(w, h) > 1400 else " (ready)"
+            self.var_cover_info.set(f"{fmt} {w}×{h} • {kb:.0f} KB{note}")
+        except Exception:
+            self._cover_ctk_img = None
+            self.lbl_cover_preview.configure(image=None, text="Err")
+            self.var_cover_info.set("Could not preview image.")
+
+    def _optimize_cover_inplace(self):
+        p = self.var_cover.get().strip()
+        if not p or not os.path.isfile(p):
+            messagebox.showinfo("No Cover Selected", "Choose or drop a cover image first.", parent=self)
+            return
+        try:
+            from sacd_studio.core.artwork import prepare_cover_for_iso_dir
+            dst = prepare_cover_for_iso_dir(p, os.path.dirname(os.path.abspath(self.disc.iso_path)), max_dim=1400)
+            if dst:
+                self.var_cover.set(dst)
+                self._refresh_cover_preview()
+        except Exception as exc:
+            messagebox.showerror("Cover Optimize Failed", str(exc), parent=self)
 
     def _commit_current_track(self):
         if self.cur_trk_idx < 0 or self.cur_area_idx not in self.track_buffers:

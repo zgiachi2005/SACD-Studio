@@ -551,9 +551,14 @@ def _build_id3v2(
 
     if cover_path and os.path.isfile(cover_path):
         try:
-            with open(cover_path, "rb") as cf:
-                img_bytes = cf.read()
-            mime = b"image/png" if cover_path.lower().endswith(".png") else b"image/jpeg"
+            try:
+                from sacd_studio.core.artwork import optimize_cover_art_bytes
+                img_bytes, mime_str, _w, _h = optimize_cover_art_bytes(cover_path, max_dim=1400)
+                mime = mime_str.encode("ascii")
+            except Exception:
+                with open(cover_path, "rb") as cf:
+                    img_bytes = cf.read()
+                mime = b"image/png" if cover_path.lower().endswith(".png") else b"image/jpeg"
             # APIC: encoding(0=latin1) + mime + NUL + pic_type(3=front cover) + desc(NUL) + image_data
             apic_payload = b"\x00" + mime + b"\x00\x03\x00" + img_bytes
             body += b"APIC" + struct.pack(">IH", len(apic_payload), 0) + apic_payload
@@ -1149,8 +1154,16 @@ def extract_sacd_track(
                 meta_args += ["-metadata", f"isrc={track.isrc}"]
 
             cmd = [ffmpeg, "-y", "-v", "error", "-i", tmp_dsf]
-            if fmt == "flac" and resolved_cover:
-                cmd += ["-i", resolved_cover, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
+            if fmt in ("flac", "alac") and resolved_cover:
+                eff_cov = resolved_cover
+                try:
+                    from sacd_studio.core.artwork import prepare_cover_for_iso_dir
+                    opt_c = prepare_cover_for_iso_dir(resolved_cover, tmp, max_dim=1400)
+                    if opt_c:
+                        eff_cov = opt_c
+                except Exception:
+                    pass
+                cmd += ["-i", eff_cov, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
             af_chain = _build_pcm_af_filter(
                 pcm_gain_db=eff_gain_db,
                 pcm_lpf_hz=pcm_lpf_hz,
@@ -1361,8 +1374,16 @@ def _extract_single_file_album(
                 meta_args += ["-metadata", f"genre={disc.genre}"]
 
             cmd = [ffmpeg, "-y", "-v", "error", "-i", tmp_dsf]
-            if fmt == "flac" and resolved_cover:
-                cmd += ["-i", resolved_cover, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
+            if fmt in ("flac", "alac") and resolved_cover:
+                eff_cov = resolved_cover
+                try:
+                    from sacd_studio.core.artwork import prepare_cover_for_iso_dir
+                    opt_c = prepare_cover_for_iso_dir(resolved_cover, tmp, max_dim=1400)
+                    if opt_c:
+                        eff_cov = opt_c
+                except Exception:
+                    pass
+                cmd += ["-i", eff_cov, "-map", "0:a", "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic"]
             af_chain = _build_pcm_af_filter(
                 pcm_gain_db=eff_gain,
                 pcm_lpf_hz=pcm_lpf_hz,

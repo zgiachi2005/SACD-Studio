@@ -8,6 +8,7 @@ from typing import List
 import customtkinter as ctk
 
 from sacd_studio.core.cd_exporter import export_files_to_redbook_cd
+from sacd_studio.core.disk_check import check_disk_space, estimate_cd_export_bytes
 from sacd_studio.core.dsd_reader import (
     load_sdm_profile,
     probe_dsd_track,
@@ -500,6 +501,26 @@ class TranscodeTabMixin:
         if fmt == "cd_redbook":
             paths = [x["path"] for x in self.transcode_items]
             eff_out = out_dir or os.path.join(os.path.dirname(paths[0]), "RedBook_Audio_CD")
+
+            def _parse_dur(val: str) -> float:
+                parts = [p.strip() for p in str(val or "").split(":")]
+                try:
+                    nums = [float(p) for p in parts]
+                    if len(nums) == 3:
+                        return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+                    if len(nums) == 2:
+                        return nums[0] * 60.0 + nums[1]
+                    return nums[0] if nums else 0.0
+                except ValueError:
+                    return 0.0
+
+            durs = [_parse_dur(x.get("duration", "0:00")) for x in self.transcode_items]
+            est_out, est_tmp = estimate_cd_export_bytes(sum(durs), max(durs, default=0.0))
+            dcheck = check_disk_space(eff_out, est_out, est_tmp)
+            if not dcheck.ok:
+                if not messagebox.askyesno("Low Disk Space Warning", f"{dcheck.message}\n\nContinue CD export anyway?"):
+                    return
+
             os.makedirs(eff_out, exist_ok=True)
             cd_gain = CD_GAIN_GUI_MAP.get(self.var_tc_cd_gain.get(), 6.0)
             cd_dither = CD_DITHER_GUI_MAP.get(self.var_tc_cd_dither.get(), "tpdf")

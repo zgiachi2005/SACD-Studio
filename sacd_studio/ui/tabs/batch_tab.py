@@ -9,7 +9,9 @@ from typing import List
 
 import customtkinter as ctk
 
+from sacd_studio.core.disk_check import load_batch_checkpoint, save_batch_checkpoint
 from sacd_studio.core.dsd_reader import DsdTrack, probe_cue_tracks, probe_dsd_track, transcode_high_dsd_to_file
+from sacd_studio.core.progress import ProgressTracker
 from sacd_studio.core.sacd_builder import BuildCancelledError, build_sacd_iso
 from sacd_studio.core.sacd_editor import convert_2064_to_2048_iso
 from sacd_studio.core.sacd_extractor import (
@@ -403,19 +405,8 @@ class BatchTabMixin:
         )
         if not path:
             return
-        payload = [
-            {
-                "job_type": j.job_type,
-                "source": j.source,
-                "output": j.output,
-                "options": j.options,
-                "status": "Pending" if j.status == "Running..." else j.status,
-            }
-            for j in self.batch_jobs
-        ]
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
-        self.var_batch_status.set(f"Saved {len(payload)} batch job(s) to {os.path.basename(path)}.")
+        save_batch_checkpoint(path, self.batch_jobs)
+        self.var_batch_status.set(f"Saved checkpoint ({len(self.batch_jobs)} job(s)) to {os.path.basename(path)}.")
 
     def _load_batch_queue(self):
         if self.batch_running:
@@ -431,22 +422,31 @@ class BatchTabMixin:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 raw = json.load(f)
-            if not isinstance(raw, list):
-                raise ValueError("Invalid .sacdbatch format (expected a JSON list).")
+            if isinstance(raw, dict):
+                items = load_batch_checkpoint(path)
+            elif isinstance(raw, list):
+                items = raw
+            else:
+                raise ValueError("Invalid .sacdbatch format (expected a JSON object or list).")
             jobs: List[BatchJob] = []
-            for item in raw:
+            for item in items:
+                status = str(item.get("status", "Pending"))
+                if status == "Running...":
+                    status = "Pending"
                 jobs.append(
                     BatchJob(
                         job_type=str(item["job_type"]),
                         source=str(item["source"]),
                         output=str(item["output"]),
                         options=dict(item.get("options") or {}),
-                        status=str(item.get("status", "Pending")),
+                        status=status,
                     )
                 )
+            done_n = sum(1 for j in jobs if j.status.startswith("Done"))
             self.batch_jobs = jobs
             self._refresh_batch_tree()
-            self.var_batch_status.set(f"Loaded {len(jobs)} job(s) from {os.path.basename(path)}.")
+            suffix = f" ({done_n} done — will skip on resume)" if done_n else ""
+            self.var_batch_status.set(f"Loaded {len(jobs)} job(s) from {os.path.basename(path)}{suffix}.")
         except Exception as exc:
             messagebox.showerror("Batch Queue Load Failed", str(exc))
 
@@ -807,6 +807,8 @@ class BatchTabMixin:
             fail_count = 0
             cancelled = False
 
+            tracker = ProgressTracker()
+
             for idx, job in enumerate(self.batch_jobs):
                 if job.status.startswith("Done"):
                     ok_count += 1
@@ -819,11 +821,11 @@ class BatchTabMixin:
                 self.after(0, self._refresh_batch_tree)
 
                 def sub_prog(step, tot, msg, j_idx=idx):
-                    frac = max(0.0, min(1.0, (j_idx + (float(step) / max(1.0, float(tot)))) / max(1.0, float(total_jobs))))
-                    pct = int(round(frac * 100.0))
-                    self.after(0, lambda f=frac, p=pct, m=msg, ji=j_idx: (
+                    j_frac = max(0.0, min(1.0, float(step) / max(1.0, float(tot))))
+                    frac, label = tracker.update(j_idx + j_frac, total_jobs, f"[Job {j_idx + 1}/{total_jobs}] {msg}")
+                    self.after(0, lambda f=frac, lbl=label: (
                         self.batch_progress.set(f),
-                        self.var_batch_status.set(f"{p}% — [Job {ji + 1}/{total_jobs}] {m}"),
+                        self.var_batch_status.set(lbl),
                     ))
 
                 try:

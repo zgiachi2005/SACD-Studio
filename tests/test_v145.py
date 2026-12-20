@@ -606,10 +606,10 @@ def test_6_streaming_reauthor_bounded_ram_and_percentages():
         steps = [s for s, _, _ in prog_dst]
         assert all(a <= b for a, b in zip(steps, steps[1:]))
 
-        # 3. Ensure inspect_tab.py formats overall percentage in all 3 progress callbacks
+        # 3. Ensure inspect_tab.py tracks overall percentage/ETA in all 3 progress callbacks
         with open("sacd_studio/ui/tabs/inspect_tab.py", "r", encoding="utf-8") as fh:
             inspect_tab_src = fh.read()
-        assert inspect_tab_src.count('label = f"{pct}% — {msg}"') == 3
+        assert inspect_tab_src.count("tracker.update(step, total, msg)") == 3
 
 
 def test_7_v154_simd_fused_sdm_interleave_and_io():
@@ -809,11 +809,11 @@ def test_8_v155_packer_stripper_streaming_and_ui_pct():
         res_bad = convert_2064_to_2048_iso(iso_2064_bad, os.path.join(tmp, "strip_bad.iso"), verify_edc=True)
         assert res_bad["edc_errors"] == 2
 
-        # 4. UI live percentage formatting present in Extract, Batch, and Transcode tabs
+        # 4. UI live percentage/ETA formatting present in Extract, Batch, and Transcode tabs
         with open("sacd_studio/ui/tabs/extract_tab.py", "r", encoding="utf-8") as fh:
-            assert fh.read().count('label = f"{pct}% — {msg}"') == 2
+            assert fh.read().count("tracker.update(step, total, msg)") == 2
         with open("sacd_studio/ui/tabs/batch_tab.py", "r", encoding="utf-8") as fh:
-            assert "{p}% — [Job {ji + 1}/{total_jobs}]" in fh.read()
+            assert "tracker.update(j_idx + j_frac, total_jobs" in fh.read()
         with open("sacd_studio/ui/tabs/transcode_tab.py", "r", encoding="utf-8") as fh:
             tc_src = fh.read()
             assert "{p}% — {m}" in tc_src and "100% — Completed" in tc_src
@@ -825,5 +825,129 @@ def test_8_v155_packer_stripper_streaming_and_ui_pct():
             assert "startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'" in yml
 
 
+def test_9_v156_eta_diskcheck_artwork_and_isodiff():
+    """Verify ProgressTracker ETA/speed, disk checks & checkpoints, cover optimization, and ISO-to-ISO diff."""
+    import io
+    import shutil
+    import time
+    from PIL import Image
 
+    from sacd_studio.core.artwork import (
+        DEFAULT_MAX_COVER_DIM,
+        get_image_info,
+        optimize_cover_art_bytes,
+        prepare_cover_for_iso_dir,
+        save_optimized_cover_art,
+    )
+    from sacd_studio.core.disk_check import (
+        check_disk_space,
+        estimate_cd_export_bytes,
+        estimate_extract_bytes,
+        estimate_iso_build_bytes,
+        estimate_reauthor_bytes,
+        load_batch_checkpoint,
+        save_batch_checkpoint,
+    )
+    from sacd_studio.core.iso_diff import compare_sacd_isos, format_iso_diff_report
+    from sacd_studio.core.progress import ProgressTracker, format_duration_eta
+    from sacd_studio.core.sacd_editor import patch_sacd_iso_metadata
+    from sacd_studio.ui.theme import BatchJob
 
+    # 1. ProgressTracker formatting (realtime x, MB/s, and ETA)
+    assert format_duration_eta(0) == "00:00"
+    assert format_duration_eta(125) == "02:05"
+    assert format_duration_eta(3661) == "01:01:01"
+
+    tr_rt = ProgressTracker(audio_duration_sec=100.0)
+    tr_rt.start_time = time.monotonic() - 1.0
+    frac_rt, lbl_rt = tr_rt.update(25, 100, "Encoding")
+    assert abs(frac_rt - 0.25) < 1e-6
+    assert "25% — Encoding" in lbl_rt
+    assert "x • ETA " in lbl_rt
+
+    tr_mb = ProgressTracker(total_bytes=100 * 1024 * 1024)
+    tr_mb.start_time = time.monotonic() - 2.0
+    frac_mb, lbl_mb = tr_mb.update(50, 100, "Copying")
+    assert abs(frac_mb - 0.5) < 1e-6
+    assert "MB/s • ETA " in lbl_mb
+
+    with tempfile.TemporaryDirectory(prefix="sacd_v156_") as tmp:
+        # 2. Disk-space pre-check & estimators + batch checkpoint round-trip
+        ok_res = check_disk_space(tmp, 1024, 1024)
+        assert ok_res.ok and "Disk OK" in ok_res.message
+        low_res = check_disk_space(tmp, 1024 ** 6, 0)
+        assert not low_res.ok and "Low disk space" in low_res.message
+
+        t1 = _make_dsd_track("Track A", 2, frames=25, seed=11)
+        t2 = _make_dsd_track("Track B", 2, frames=25, seed=22)
+        out_b, tmp_b = estimate_iso_build_bytes([t1, t2], [], use_dst=False)
+        out_dst, tmp_dst = estimate_iso_build_bytes([t1, t2], [], use_dst=True)
+        assert out_b > out_dst > 0 and tmp_dst >= tmp_b > 0
+
+        cd_out, cd_tmp = estimate_cd_export_bytes(600.0, 200.0)
+        assert cd_out > 0 and cd_tmp > 0
+
+        ckpt = os.path.join(tmp, "queue.sacdbatch")
+        jobs = [
+            BatchJob(job_type="author", source="/a", output="/a.iso", options={"use_dst": True}, status="Done"),
+            BatchJob(job_type="extract", source="/b.iso", output="/b", options={"fmt": "dsf"}, status="Pending"),
+        ]
+        save_batch_checkpoint(ckpt, jobs)
+        loaded = load_batch_checkpoint(ckpt)
+        assert len(loaded) == 2
+        assert loaded[0]["status"] == "Done" and loaded[0]["options"]["use_dst"] is True
+        assert loaded[1]["job_type"] == "extract" and loaded[1]["status"] == "Pending"
+
+        # 3. Artwork optimization (2000x1600 RGBA PNG -> <=1400 px RGB JPEG)
+        big_png = os.path.join(tmp, "big_cover.png")
+        img = Image.new("RGBA", (2000, 1600), (40, 120, 200, 180))
+        img.save(big_png, format="PNG")
+        opt_bytes, mime, ow, oh = optimize_cover_art_bytes(big_png, max_dim=DEFAULT_MAX_COVER_DIM)
+        assert mime == "image/jpeg" and (ow, oh) == (1400, 1120)
+        with Image.open(io.BytesIO(opt_bytes)) as opt_im:
+            assert opt_im.mode == "RGB"
+            assert max(opt_im.size) <= DEFAULT_MAX_COVER_DIM
+            assert opt_im.size == (1400, 1120)
+
+        out_jpg = os.path.join(tmp, "opt_cover.jpg")
+        saved_p, sw, sh, sbytes = save_optimized_cover_art(big_png, out_jpg, max_dim=1400)
+        assert saved_p == out_jpg and (sw, sh) == (1400, 1120) and sbytes > 0
+        iw, ih, ifmt = get_image_info(out_jpg)
+        assert (iw, ih) == (1400, 1120) and ifmt == "JPEG"
+
+        cov_dir = os.path.join(tmp, "iso_dir")
+        os.makedirs(cov_dir, exist_ok=True)
+        iso_cov = prepare_cover_for_iso_dir(big_png, cov_dir, max_dim=1400)
+        assert iso_cov and os.path.basename(iso_cov) == "Cover.jpg" and os.path.isfile(iso_cov)
+
+        # 4. ISO-to-ISO Diff / Bit-Exact verification
+        iso_a = os.path.join(tmp, "iso_a.iso")
+        iso_b_meta = os.path.join(tmp, "iso_b_meta.iso")
+        iso_c_diff = os.path.join(tmp, "iso_c_diff.iso")
+        build_sacd_iso(tracks=[t1, t2], output_iso_path=iso_a, album_title="Original Album", album_artist="Artist A")
+        shutil.copy2(iso_a, iso_b_meta)
+        patch_sacd_iso_metadata(iso_b_meta, album_title="Renamed Album", album_artist="Artist A")
+
+        t2_alt = _make_dsd_track("Track B", 2, frames=25, seed=99)
+        build_sacd_iso(tracks=[t1, t2_alt], output_iso_path=iso_c_diff, album_title="Original Album", album_artist="Artist A")
+
+        disc_a = inspect_sacd_iso(iso_a)
+        re_out, re_tmp = estimate_reauthor_bytes(disc_a, keep_stereo=True, keep_mch=False, use_dst=True)
+        assert re_out > 0 and re_tmp > 0
+        ex_out, ex_tmp = estimate_extract_bytes(disc_a.areas[0], disc_a.areas[0].tracks, "flac", pcm_rate=88200)
+        assert ex_out > 0 and ex_tmp > 0
+
+        diff_same = compare_sacd_isos(iso_a, iso_a, compute_fingerprints=True)
+        assert diff_same.audio_identical is True
+        assert diff_same.metadata_diffs == []
+
+        diff_meta = compare_sacd_isos(iso_a, iso_b_meta, compute_fingerprints=True)
+        assert diff_meta.audio_identical is True
+        assert any("Title" in d or "Renamed Album" in d for d in diff_meta.metadata_diffs)
+        txt = format_iso_diff_report(diff_meta)
+        assert "BIT-EXACT MATCH (100% LOSSLESS)" in txt and "Renamed Album" in txt
+
+        diff_audio = compare_sacd_isos(iso_a, iso_c_diff, compute_fingerprints=True)
+        assert diff_audio.audio_identical is False
+        assert sum(1 for td in diff_audio.track_diffs if td.audio_match is True) == 1
+        assert sum(1 for td in diff_audio.track_diffs if td.audio_match is False) == 1
