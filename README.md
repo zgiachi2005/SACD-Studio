@@ -128,12 +128,14 @@ pdflatex docs/SACD_Studio_Manual.tex   # second pass for table of contents & cro
 
 ---
 
-## Pre-Built Multi-OS Releases & Windows SmartScreen
+## Pre-Built Multi-OS Releases
 
 GitHub Actions (`.github/workflows/build-exe.yml`) runs automated verification (`pytest` + headless GUI smoke test) and publishes release artifacts with `.sha256` checksums on tags `v*` or manual `workflow_dispatch`:
-- **Windows:** portable `SACD.Studio.exe` + `SACD.Studio.exe.sha256`
-- **Linux:** `.tar.gz` bundle + `.sha256`
-- **macOS:** `.tar.gz` bundle + `.sha256`
+- **Windows:** `SACD.Studio.exe` + `SACD.Studio.exe.sha256`
+- **Linux (`x86_64`):** `SACD-Studio-linux-x86_64.tar.gz` + `SACD-Studio-linux-x86_64.tar.gz.sha256`
+- **macOS:** `SACD-Studio-macos.tar.gz` + `SACD-Studio-macos.tar.gz.sha256`
+
+### Windows (Portable EXE & SmartScreen)
 
 Because `SACD.Studio.exe` is not signed with a paid Authenticode certificate, Windows Defender SmartScreen may show **"Windows protected your PC"** on first launch:
 
@@ -146,6 +148,49 @@ Because `SACD.Studio.exe` is not signed with a paid Authenticode certificate, Wi
    - Right-click `SACD.Studio.exe` → **Properties** → check **Unblock** → **Apply / OK**, **or**
    - In PowerShell: `Unblock-File -Path ".\SACD.Studio.exe"`
 3. *(Optional)* You can also inspect the source and run directly via `python main.py`.
+
+### Linux (`x86_64` `.tar.gz` Archive)
+
+1. **Download** both `SACD-Studio-linux-x86_64.tar.gz` and `SACD-Studio-linux-x86_64.tar.gz.sha256` from the GitHub Release.
+2. **Verify the SHA-256 checksum, extract, and run:**
+   ```bash
+   sha256sum -c SACD-Studio-linux-x86_64.tar.gz.sha256
+   tar -xzf SACD-Studio-linux-x86_64.tar.gz
+   chmod +x SACD-Studio-linux-x86_64
+   ./SACD-Studio-linux-x86_64
+   ```
+3. *(Optional)* Install onto your `PATH`:
+   ```bash
+   install -m 755 SACD-Studio-linux-x86_64 ~/.local/bin/sacd-studio
+   ```
+4. **Recommended external tools** (PCM decoding, WavPack DSD, and disc burning):
+   ```bash
+   sudo apt install ffmpeg wavpack
+   # Optional, for direct SACD-R / Audio CD burning:
+   sudo apt install dvd+rw-tools cdrdao wodim
+   ```
+
+### macOS (`.tar.gz` Archive)
+
+1. **Download** both `SACD-Studio-macos.tar.gz` and `SACD-Studio-macos.tar.gz.sha256` from the GitHub Release.
+2. **Verify the SHA-256 checksum, extract, clear Gatekeeper quarantine, and run:**
+   ```bash
+   shasum -a 256 -c SACD-Studio-macos.tar.gz.sha256
+   tar -xzf SACD-Studio-macos.tar.gz
+   chmod +x SACD-Studio-macos
+   xattr -d com.apple.quarantine SACD-Studio-macos 2>/dev/null || true
+   ./SACD-Studio-macos
+   ```
+   *(Because the binary is not Apple-notarized, macOS may block it on first launch until quarantine is cleared with `xattr` above or allowed in **System Settings → Privacy & Security → Open Anyway**.)*
+3. *(Optional)* Install onto your `PATH`:
+   ```bash
+   install -m 755 SACD-Studio-macos /usr/local/bin/sacd-studio
+   ```
+4. **Recommended external tools:**
+   ```bash
+   brew install ffmpeg wavpack
+   ```
+   *(Pre-built macOS releases are built on GitHub's `macos-latest` Apple Silicon runner; Intel Macs can run from source via `python main.py`.)*
 
 ---
 
