@@ -39,10 +39,13 @@ class _HoverTooltip:
         self.delay_ms = delay_ms
         self._after_id = None
         self._tip_win = None
-        widget.bind("<Enter>", self._schedule, add="+")
-        widget.bind("<Leave>", self._hide, add="+")
-        widget.bind("<ButtonPress>", self._hide, add="+")
-        widget.bind("<Destroy>", self._hide, add="+")
+        try:
+            widget.bind("<Enter>", self._schedule, add="+")
+            widget.bind("<Leave>", self._hide, add="+")
+            widget.bind("<ButtonPress>", self._hide, add="+")
+            widget.bind("<Destroy>", self._hide, add="+")
+        except NotImplementedError:
+            pass
 
     def set_text(self, text: str):
         self.text = text

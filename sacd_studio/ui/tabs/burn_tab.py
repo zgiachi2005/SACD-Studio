@@ -90,7 +90,7 @@ class BurnTabMixin:
         )
         self.seg_burn_mode.grid(row=1, column=0, sticky="ew", pady=(10, 0))
         attach_tooltip(
-            self.seg_burn_mode,
+            header,
             "Choose SACD-R (.iso to DVD-R/DVD+R/DVD+R DL) or Red Book Audio CD (.cue sheet or folder of 16-bit / 44.1 kHz WAV files).",
         )
 

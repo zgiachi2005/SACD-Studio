@@ -144,6 +144,9 @@ def test_1_authoring_settings_dialog_and_create_tab_declutter():
     assert '"burn": (self.view_burn, self.nav_burn)' in main_win_src
     assert "def _open_burn_dialog" in main_win_src
     assert "self.burn_progress" in burn_tab_src and "self.var_burn_pct" in burn_tab_src and "self.var_burn_status" in burn_tab_src
+    assert "attach_tooltip(\n            self.seg_burn_mode" not in burn_tab_src
+    dsp_src = open(os.path.join(REPO_ROOT, "sacd_studio", "ui", "dialogs", "authoring_dsp.py"), encoding="utf-8").read()
+    assert "except NotImplementedError:" in dsp_src
 
 
 def test_2_streaming_memory_optimization_and_chunk_parity():
