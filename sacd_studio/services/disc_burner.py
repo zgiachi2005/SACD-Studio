@@ -526,9 +526,16 @@ def build_windows_imapi2_iso_script(
     verify: bool = False,
     eject: bool = True,
 ) -> str:
-    """Build a PowerShell script burning an ISO image using native Windows IMAPI2 COM."""
+    """Build a PowerShell script burning an ISO image using native Windows IMAPI2 COM with live progress."""
+    norm_iso = os.path.normpath(iso_path)
     sp = _parse_speed_int(speed)
-    speed_line = f"$fmt.SetWriteSpeed({sp * 1385 // 2}, $false)" if sp is not None else ""
+    # DVD 1x = 1385 KB/s = ~676 sectors/sec (2048 B/sector)
+    speed_line = (
+        f"try {{ $fmt.SetWriteSpeed({sp * 676}, $false); Write-Output 'PROGRESS:4:Write speed set to {sp}x.' }} "
+        f"catch {{ Write-Output 'LOG:Requested {sp}x speed not supported by drive/media; using Auto speed.' }}"
+        if sp is not None
+        else "Write-Output 'PROGRESS:4:Using Auto write speed.'"
+    )
     drive_lookup = (
         f"$recId = {_ps_quote(drive_id)}"
         if drive_id
@@ -536,36 +543,134 @@ def build_windows_imapi2_iso_script(
     )
     finalize_bool = "$true" if finalize else "$false"
     eject_line = "try { $rec.EjectMedia() } catch {}" if eject else ""
-    verify_line = (
-        "Write-Output 'VERIFY_REQUESTED'" if verify else ""
+    verify_block = (
+        "\n".join(
+            [
+                "Write-Output 'PROGRESS:97:Verifying written disc SHA-256...'",
+                "try {",
+                "    $vols = @($rec.VolumePathNames)",
+                "    $drvLetter = $null",
+                "    foreach ($v in $vols) { if ($v -match '^([A-Za-z]):') { $drvLetter = $Matches[1]; break } }",
+                "    if ($drvLetter) {",
+                "        $rawPath = \"\\\\.\\$($drvLetter):\"",
+                "        $shaSrc = [System.Security.Cryptography.SHA256]::Create()",
+                "        $shaDst = [System.Security.Cryptography.SHA256]::Create()",
+                "        $fsSrc = [System.IO.File]::OpenRead($isoPath)",
+                "        $fsDst = [System.IO.File]::Open($rawPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)",
+                "        try {",
+                "            $bufSrc = New-Object byte[] 1048576",
+                "            $bufDst = New-Object byte[] 1048576",
+                "            [int64]$totalLen = $fsSrc.Length",
+                "            [int64]$done = 0",
+                "            while ($done -lt $totalLen) {",
+                "                $toRead = [int][Math]::Min($bufSrc.Length, $totalLen - $done)",
+                "                $r1 = $fsSrc.Read($bufSrc, 0, $toRead)",
+                "                if ($r1 -le 0) { break }",
+                "                $r2 = $fsDst.Read($bufDst, 0, $r1)",
+                "                if ($r2 -ne $r1) { throw \"Disc readback truncated at $done bytes.\" }",
+                "                [void]$shaSrc.TransformBlock($bufSrc, 0, $r1, $null, 0)",
+                "                [void]$shaDst.TransformBlock($bufDst, 0, $r2, $null, 0)",
+                "                $done += $r1",
+                "            }",
+                "            [void]$shaSrc.TransformFinalBlock([byte[]]@(), 0, 0)",
+                "            [void]$shaDst.TransformFinalBlock([byte[]]@(), 0, 0)",
+                "            $h1 = [BitConverter]::ToString($shaSrc.Hash).Replace('-', '')",
+                "            $h2 = [BitConverter]::ToString($shaDst.Hash).Replace('-', '')",
+                "            if ($h1 -eq $h2) { Write-Output \"VERIFIED:OK:$($h1.Substring(0,16))\" } else { Write-Output \"VERIFIED:FAIL:SHA-256 mismatch (src=$($h1.Substring(0,12)) disc=$($h2.Substring(0,12)))\" }",
+                "        } finally { $fsSrc.Dispose(); $fsDst.Dispose(); $shaSrc.Dispose(); $shaDst.Dispose() }",
+                "    } else {",
+                "        Write-Output 'VERIFIED:SKIP:Could not determine drive letter for readback verify.'",
+                "    }",
+                "} catch {",
+                "    Write-Output \"VERIFIED:SKIP:$($_.Exception.Message)\"",
+                "}",
+            ]
+        )
+        if verify
+        else ""
     )
     return "\n".join(
         [
             "$ErrorActionPreference = 'Stop'",
-            f"$isoPath = {_ps_quote(iso_path)}",
+            "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
+            f"$isoPath = {_ps_quote(norm_iso)}",
+            "Write-Output 'PROGRESS:1:Initializing IMAPI2 disc recorder...'",
             "$master = New-Object -ComObject IMAPI2.MsftDiscMaster2",
             "if ($master.Count -eq 0) { throw 'No optical disc recorder detected.' }",
             drive_lookup,
             "$rec = New-Object -ComObject IMAPI2.MsftDiscRecorder2",
             "$rec.InitializeDiscRecorder($recId)",
+            "Write-Output 'PROGRESS:2:Checking inserted media compatibility...'",
             "$fmt = New-Object -ComObject IMAPI2.MsftDiscFormat2Data",
             "$fmt.Recorder = $rec",
             "$fmt.ClientName = 'SACD Studio'",
             f"$fmt.ForceMediaToBeClosed = {finalize_bool}",
-            speed_line,
             "if (-not $fmt.IsCurrentMediaSupported($rec)) { throw 'Inserted disc media is not supported or not writable.' }",
-            "Add-Type -TypeDefinition @'",
+            speed_line,
+            "Write-Output 'PROGRESS:4:Preparing ISO stream reader...'",
+            "Add-Type -WarningAction SilentlyContinue -TypeDefinition @'",
             "using System;",
+            "using System.Diagnostics;",
             "using System.IO;",
             "using System.Runtime.InteropServices;",
             "using System.Runtime.InteropServices.ComTypes;",
             "public static class SacdIsoStreamHelper {",
-            "    public class ManagedIStream : IStream {",
+            "    public class ManagedIStream : IStream, IDisposable {",
             "        private readonly FileStream _fs;",
-            "        public ManagedIStream(string path) { _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read); }",
-            "        public void Read(byte[] pv, int cb, IntPtr pcbRead) { int r = _fs.Read(pv, 0, cb); if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, r); }",
-            "        public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition) { long p = _fs.Seek(dlibMove, (SeekOrigin)dwOrigin); if (plibNewPosition != IntPtr.Zero) Marshal.WriteInt64(plibNewPosition, p); }",
-            "        public void Stat(out System.Runtime.InteropServices.ComTypes.STATSTG pstatstg, int grfStatFlag) { pstatstg = new System.Runtime.InteropServices.ComTypes.STATSTG { cbSize = _fs.Length, type = 2 }; }",
+            "        private readonly long _totalBytes;",
+            "        private readonly Stopwatch _sw;",
+            "        private long _lastReportMs;",
+            "        private int _lastPct;",
+            "        private bool _reportedFinalize;",
+            "        public ManagedIStream(string path) {",
+            "            _fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1048576);",
+            "            _totalBytes = _fs.Length;",
+            "            _sw = Stopwatch.StartNew();",
+            "            _lastReportMs = -1000;",
+            "            _lastPct = -1;",
+            "            _reportedFinalize = false;",
+            "        }",
+            "        private void EmitProgress(bool force) {",
+            "            if (_totalBytes <= 0) return;",
+            "            long pos = _fs.Position;",
+            "            double frac = Math.Min(1.0, Math.Max(0.0, (double)pos / (double)_totalBytes));",
+            "            int pct = (int)Math.Round(5.0 + frac * 90.0);",
+            "            long nowMs = _sw.ElapsedMilliseconds;",
+            "            if (!force && pct == _lastPct && (nowMs - _lastReportMs) < 750) return;",
+            "            if (!force && (nowMs - _lastReportMs) < 350) return;",
+            "            _lastPct = pct;",
+            "            _lastReportMs = nowMs;",
+            "            double mbDone = pos / 1048576.0;",
+            "            double mbTotal = _totalBytes / 1048576.0;",
+            "            double secs = Math.Max(0.001, _sw.Elapsed.TotalSeconds);",
+            "            double mbps = mbDone / secs;",
+            "            string etaTxt = \"\";",
+            "            if (mbps > 0.05 && pos < _totalBytes) {",
+            "                int etaSec = (int)Math.Round((mbTotal - mbDone) / mbps);",
+            "                etaTxt = string.Format(\" • ETA {0:D2}:{1:D2}\", etaSec / 60, etaSec % 60);",
+            "            }",
+            "            Console.WriteLine(string.Format(\"PROGRESS:{0}:Writing ISO ({1:F0} / {2:F0} MB • {3:F1} MB/s{4})\", pct, mbDone, mbTotal, mbps, etaTxt));",
+            "            Console.Out.Flush();",
+            "            if (!_reportedFinalize && pos >= _totalBytes) {",
+            "                _reportedFinalize = true;",
+            "                Console.WriteLine(\"PROGRESS:96:Finalizing disc (writing lead-out)...\");",
+            "                Console.Out.Flush();",
+            "            }",
+            "        }",
+            "        public void Read(byte[] pv, int cb, IntPtr pcbRead) {",
+            "            int r = _fs.Read(pv, 0, cb);",
+            "            if (pcbRead != IntPtr.Zero) Marshal.WriteInt32(pcbRead, r);",
+            "            if (r > 0) EmitProgress(false);",
+            "            else if (!_reportedFinalize) EmitProgress(true);",
+            "        }",
+            "        public void Seek(long dlibMove, int dwOrigin, IntPtr plibNewPosition) {",
+            "            long p = _fs.Seek(dlibMove, (SeekOrigin)dwOrigin);",
+            "            if (plibNewPosition != IntPtr.Zero) Marshal.WriteInt64(plibNewPosition, p);",
+            "        }",
+            "        public void Stat(out System.Runtime.InteropServices.ComTypes.STATSTG pstatstg, int grfStatFlag) {",
+            "            pstatstg = new System.Runtime.InteropServices.ComTypes.STATSTG { cbSize = _totalBytes, type = 2 };",
+            "        }",
+            "        public void Dispose() { _fs.Dispose(); }",
             "        public void Write(byte[] pv, int cb, IntPtr pcbWritten) { throw new NotSupportedException(); }",
             "        public void SetSize(long libNewSize) { throw new NotSupportedException(); }",
             "        public void CopyTo(IStream pstm, long cb, IntPtr pcbRead, IntPtr pcbWritten) { throw new NotSupportedException(); }",
@@ -578,9 +683,14 @@ def build_windows_imapi2_iso_script(
             "}",
             "'@",
             "$stream = New-Object SacdIsoStreamHelper+ManagedIStream($isoPath)",
-            "Write-Output 'PROGRESS:5:Starting IMAPI2 ISO burn...'",
-            "$fmt.Write($stream)",
-            verify_line,
+            "try {",
+            "    Write-Output 'PROGRESS:5:Starting IMAPI2 ISO burn (lead-in & buffer fill)...'",
+            "    $fmt.Write($stream)",
+            "    Write-Output 'PROGRESS:96:Lead-out & finalization complete.'",
+            "} finally {",
+            "    $stream.Dispose()",
+            "}",
+            verify_block,
             eject_line,
             "Write-Output 'PROGRESS:100:Burn complete.'",
         ]
@@ -597,21 +707,29 @@ def build_windows_imapi2_cd_script(
 ) -> str:
     """Build a PowerShell script burning Red Book Audio CD tracks via Windows IMAPI2 TrackAtOnce."""
     _ = verify
+    norm_paths = [os.path.normpath(p) for p in wav_paths]
     sp = _parse_speed_int(speed)
-    speed_line = f"$tao.SetWriteSpeed({sp * 75}, $false)" if sp is not None else ""
+    speed_line = (
+        f"try {{ $tao.SetWriteSpeed({sp * 75}, $false) }} "
+        f"catch {{ Write-Output 'LOG:Requested {sp}x speed not supported; using Auto speed.' }}"
+        if sp is not None
+        else ""
+    )
     drive_lookup = (
         f"$recId = {_ps_quote(drive_id)}"
         if drive_id
         else "$recId = $master.Item(0)"
     )
-    arr_items = ", ".join(_ps_quote(p) for p in wav_paths)
+    arr_items = ", ".join(_ps_quote(p) for p in norm_paths)
     close_line = "$tao.DoNotFinalizeMedia = $false" if finalize else "$tao.DoNotFinalizeMedia = $true"
     eject_line = "try { $rec.EjectMedia() } catch {}" if eject else ""
     return "\n".join(
         [
             "$ErrorActionPreference = 'Stop'",
+            "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}",
             f"$tracks = @({arr_items})",
             "if ($tracks.Count -eq 0) { throw 'No audio tracks provided.' }",
+            "Write-Output 'PROGRESS:1:Initializing IMAPI2 Audio CD recorder...'",
             "$master = New-Object -ComObject IMAPI2.MsftDiscMaster2",
             "if ($master.Count -eq 0) { throw 'No optical disc recorder detected.' }",
             drive_lookup,
@@ -621,9 +739,9 @@ def build_windows_imapi2_cd_script(
             "$tao.Recorder = $rec",
             "$tao.ClientName = 'SACD Studio'",
             close_line,
-            speed_line,
             "if (-not $tao.IsCurrentMediaSupported($rec)) { throw 'Inserted CD-R media is not supported or not blank.' }",
-            "Add-Type -TypeDefinition @'",
+            speed_line,
+            "Add-Type -WarningAction SilentlyContinue -TypeDefinition @'",
             "using System;",
             "using System.IO;",
             "using System.Runtime.InteropServices;",
@@ -666,11 +784,12 @@ def build_windows_imapi2_cd_script(
             "try {",
             "    $n = $tracks.Count",
             "    for ($i = 0; $i -lt $n; $i++) {",
-            "        $pct = [int](10 + (80.0 * $i / $n))",
+            "        $pct = [int](8 + (86.0 * $i / $n))",
             "        Write-Output \"PROGRESS:$($pct):Burning track $($i + 1)/$n...\"",
             "        $s = New-Object SacdCdStreamHelper+WavPcmIStream($tracks[$i])",
             "        $tao.AddAudioTrack($s)",
             "    }",
+            "    Write-Output 'PROGRESS:96:Finalizing Audio CD...'",
             "} finally {",
             "    $tao.ReleaseMedia()",
             "}",
@@ -714,6 +833,8 @@ def _run_streaming_cmd(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
         creationflags=_CREATION_FLAGS,
     )
@@ -733,12 +854,19 @@ def _run_streaming_cmd(
                 continue
             lines.append(line)
             if log_cb:
-                log_cb(line)
+                display = line[4:].strip() if line.startswith("LOG:") else line
+                log_cb(display)
             if progress_cb:
                 m_ps = re.match(r"^PROGRESS:(\d+(?:\.\d+)?):(.*)$", line)
                 if m_ps:
                     frac = max(0.0, min(1.0, float(m_ps.group(1)) / 100.0))
                     progress_cb(base_pct + frac * span_pct, m_ps.group(2).strip())
+                    continue
+                if line.startswith("VERIFIED:OK:"):
+                    progress_cb(base_pct + 0.99 * span_pct, f"SHA-256 verified OK ({line[12:]}...).")
+                    continue
+                if line.startswith("VERIFIED:SKIP:"):
+                    progress_cb(base_pct + 0.99 * span_pct, f"Verify skipped: {line[14:].strip()}")
                     continue
                 m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
                 if m_pct:
@@ -825,11 +953,27 @@ def burn_sacd_iso(
         if not ps:
             raise RuntimeError("PowerShell is required for Windows IMAPI2 burning.")
         script = build_windows_imapi2_iso_script(iso_path, drive_id, speed=speed, finalize=finalize, verify=verify, eject=eject)
-        cmd = [ps, "-NoProfile", "-NonInteractive", "-Command", script]
-        rc, log = _run_streaming_cmd(cmd, progress_cb=progress_cb, log_cb=log_cb, cancel_event=cancel_event)
+        with tempfile.TemporaryDirectory(prefix="sacd_psburn_") as tmp_ps:
+            ps_path = os.path.join(tmp_ps, "burn_iso.ps1")
+            with open(ps_path, "w", encoding="utf-8-sig") as fh:
+                fh.write(script)
+            cmd = [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps_path]
+            rc, log = _run_streaming_cmd(cmd, progress_cb=progress_cb, log_cb=log_cb, cancel_event=cancel_event)
         ok = (rc == 0)
-        msg = "SACD-R ISO burned successfully via IMAPI2." if ok else f"IMAPI2 burn failed (exit {rc})."
-        return BurnResult(success=ok, mode="sacd_iso", drive_id=drive_id, bytes_written=iso_size if ok else 0, verified=False, message=msg, log=log)
+        verified_ok = "VERIFIED:OK:" in log
+        v_fail = next((ln[14:].strip() for ln in log.splitlines() if ln.startswith("VERIFIED:FAIL:")), "")
+        v_skip = next((ln[14:].strip() for ln in log.splitlines() if ln.startswith("VERIFIED:SKIP:")), "")
+        if ok and v_fail:
+            return BurnResult(success=False, mode="sacd_iso", drive_id=drive_id, bytes_written=iso_size, verified=False, message=f"Burn finished but verification FAILED: {v_fail}", log=log)
+        if not ok:
+            msg = f"IMAPI2 burn failed (exit {rc})."
+        elif verified_ok:
+            msg = "SACD-R ISO burned and SHA-256 verified via IMAPI2."
+        elif verify and v_skip:
+            msg = f"SACD-R ISO burned via IMAPI2 (verify skipped: {v_skip})."
+        else:
+            msg = "SACD-R ISO burned successfully via IMAPI2."
+        return BurnResult(success=ok, mode="sacd_iso", drive_id=drive_id, bytes_written=iso_size if ok else 0, verified=verified_ok, message=msg, log=log)
 
     if sys_name == "Darwin":
         if not shutil.which("hdiutil"):
@@ -915,7 +1059,10 @@ def burn_audio_cd(
             if not wav_files:
                 raise ValueError("No WAV files found for Audio CD burn.")
             script = build_windows_imapi2_cd_script(wav_files, drive_id, speed=speed, finalize=finalize, verify=verify, eject=eject)
-            cmd = [ps, "-NoProfile", "-NonInteractive", "-Command", script]
+            ps_path = os.path.join(tmp_dir, "burn_cd.ps1")
+            with open(ps_path, "w", encoding="utf-8-sig") as fh:
+                fh.write(script)
+            cmd = [ps, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ps_path]
             rc, log = _run_streaming_cmd(cmd, progress_cb=progress_cb, log_cb=log_cb, cancel_event=cancel_event)
             ok = (rc == 0)
             msg = "Red Book Audio CD burned successfully via IMAPI2." if ok else f"IMAPI2 Audio CD burn failed (exit {rc})."

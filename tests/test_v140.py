@@ -490,7 +490,7 @@ def test_5_dop_volume_lock_settings_and_gui_ast(tmp: Path):
     finally:
         player.cleanup()
 
-    assert APP_VERSION in ("1.40", "1.50", "1.51", "1.52", "1.53", "1.54", "1.55", "1.56")
+    assert APP_VERSION in ("1.40", "1.50", "1.51", "1.52", "1.53", "1.54", "1.55", "1.56", "1.57")
     assert DEFAULT_SETTINGS["audio_output_mode"] == "wasapi_shared"
     assert DEFAULT_SETTINGS["audio_device_id"] == ""
     assert DEFAULT_SETTINGS["audio_device_name"] == "System Default"
@@ -515,7 +515,7 @@ def test_5_dop_volume_lock_settings_and_gui_ast(tmp: Path):
                     top_assigns[tgt.id] = ast.literal_eval(node.value)
     assert set(top_assigns["AUDIO_MODE_GUI_MAP"].values()) == set(AUDIO_OUTPUT_MODES)  # type: ignore[union-attr]
 
-    app_mix_names = ("SacdBuilderApp", "CreateTabMixin", "ExtractTabMixin", "InspectTabMixin", "BatchTabMixin", "TranscodeTabMixin", "AuditionBarMixin")
+    app_mix_names = ("SacdBuilderApp", "CreateTabMixin", "ExtractTabMixin", "InspectTabMixin", "BatchTabMixin", "TranscodeTabMixin", "BurnTabMixin", "AuditionBarMixin")
     app_methods = set()
     for cname in app_mix_names:
         app_methods.update(n.name for n in classes[cname].body if isinstance(n, ast.FunctionDef))

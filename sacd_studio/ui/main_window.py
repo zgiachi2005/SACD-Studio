@@ -26,7 +26,6 @@ from sacd_studio.services.tools_manager import (
 )
 from sacd_studio.services.watch_folder import WatchFolderService
 from sacd_studio.ui.dialogs import (
-    BurnDiscDialog,
     EditIsoMetadataDialog,
     EditTrackDialog,
     OnlineLookupDialog,
@@ -36,6 +35,7 @@ from sacd_studio.ui.dialogs import (
 )
 from sacd_studio.ui.tabs import (
     BatchTabMixin,
+    BurnTabMixin,
     CreateTabMixin,
     ExtractTabMixin,
     InspectTabMixin,
@@ -52,6 +52,7 @@ class SacdBuilderApp(
     InspectTabMixin,
     BatchTabMixin,
     TranscodeTabMixin,
+    BurnTabMixin,
     AuditionBarMixin,
     ctk.CTk,
 ):
@@ -291,6 +292,20 @@ class SacdBuilderApp(
         self.var_tc_count = tk.StringVar(value="0 file(s) queued")
         self.var_tc_status = tk.StringVar(value="Ready — Drop DSD128+ or hi-res PCM files here, or click + Add Files.")
 
+        # Integrated Burn Disc state
+        self.burning_disc = False
+        self.burn_cancel = threading.Event()
+        self.var_burn_mode = tk.StringVar(value="SACD-R Image (.iso)")
+        self.var_burn_source = tk.StringVar(value="")
+        self.var_burn_drive = tk.StringVar(value="Click Refresh Drives or open tab to scan...")
+        self.var_burn_speed = tk.StringVar(value="Auto")
+        self.var_burn_finalize = tk.BooleanVar(value=True)
+        self.var_burn_verify = tk.BooleanVar(value=False)
+        self.var_burn_eject = tk.BooleanVar(value=True)
+        self.var_burn_capacity = tk.StringVar(value="Select a source file or folder to verify disc capacity.")
+        self.var_burn_pct = tk.StringVar(value="0%")
+        self.var_burn_status = tk.StringVar(value="Ready.")
+
         # Quick Audition Player state
         self.audition_player = QuickAuditionPlayer()
         self.var_play_status = tk.StringVar(value="Audition: Idle (select a track and click Play)")
@@ -529,10 +544,10 @@ class SacdBuilderApp(
         self.nav_transcode.grid(row=7, column=0, sticky="ew", padx=12, pady=3)
 
         self.nav_burn = ctk.CTkButton(
-            sidebar, text="  ◉   Burn Disc...", anchor="w", height=38, corner_radius=8,
+            sidebar, text="  ◉   Burn Disc", anchor="w", height=38, corner_radius=8,
             fg_color="transparent", hover_color=BTN_SEC, text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            command=lambda: self._open_burn_dialog(),
+            command=lambda: self._show_view("burn"),
         )
         self.nav_burn.grid(row=8, column=0, sticky="ew", padx=12, pady=(8, 3))
 
@@ -573,6 +588,7 @@ class SacdBuilderApp(
         self.view_inspect = self._build_inspect_view(self.content)
         self.view_batch = self._build_batch_view(self.content)
         self.view_transcode = self._build_transcode_view(self.content)
+        self.view_burn = self._build_burn_view(self.content)
 
     def _on_ui_mode_change(self, val: str):
         mode = "expert" if val.lower().startswith("expert") else "basic"
@@ -681,12 +697,20 @@ class SacdBuilderApp(
         self._show_view("transcode")
 
     def _on_close(self):
+        if getattr(self, "burning_disc", False):
+            if not messagebox.askyesno(
+                "Burn In Progress",
+                "A disc burn is currently running. Cancel the burn and close SACD Studio?",
+                parent=self,
+            ):
+                return
         try:
             self.build_cancel.set()
             self.ext_cancel.set()
             self.insp_cancel.set()
             self.batch_cancel.set()
             self.transcode_cancel.set()
+            self.burn_cancel.set()
             if self.watch_service is not None:
                 self.watch_service.stop()
             self.audition_player.cleanup()
@@ -698,7 +722,13 @@ class SacdBuilderApp(
         ToolsSettingsDialog(self, self)
 
     def _open_burn_dialog(self, mode: str = "sacd_iso", source_path: str = ""):
-        BurnDiscDialog(self, initial_mode=mode, initial_path=source_path)
+        if not getattr(self, "burning_disc", False):
+            init_cd = (mode or "sacd_iso").strip().lower() in ("audio_cd", "cd", "cd_redbook")
+            self.var_burn_mode.set("Red Book Audio CD (.cue / WAV)" if init_cd else "SACD-R Image (.iso)")
+            if source_path:
+                self.var_burn_source.set(source_path)
+            self._on_burn_mode_change()
+        self._show_view("burn")
 
     def _bg_startup_update_check(self):
         def worker():
@@ -731,6 +761,7 @@ class SacdBuilderApp(
             "inspect": (self.view_inspect, self.nav_inspect),
             "batch": (self.view_batch, self.nav_batch),
             "transcode": (self.view_transcode, self.nav_transcode),
+            "burn": (self.view_burn, self.nav_burn),
         }
         for key, (view, btn) in views.items():
             if key == name:
@@ -739,6 +770,8 @@ class SacdBuilderApp(
             else:
                 view.grid_forget()
                 btn.configure(fg_color="transparent", hover_color=BTN_SEC, text_color=TEXT_MUTED)
+        if name == "burn" and not getattr(self, "_burn_drives_loaded_once", False) and not getattr(self, "burning_disc", False):
+            self._refresh_burn_drives()
 
 
 def launch_gui() -> None:
