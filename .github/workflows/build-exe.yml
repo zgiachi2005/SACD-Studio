@@ -226,6 +226,7 @@ jobs:
       - name: Publish GitHub Release (Windows & Linux)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           ls -lh release_assets
           TAG="${{ github.ref_name }}"
@@ -249,6 +250,7 @@ jobs:
       - name: Attach macOS artifact to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           ls -lh macos_assets
           TAG="${{ github.ref_name }}"
