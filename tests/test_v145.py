@@ -135,9 +135,15 @@ def test_1_authoring_settings_dialog_and_create_tab_declutter():
     for label in ("Sigma-Delta & Resampling", "Loudness & Multichannel", "Disc & Authoring", "Reset to Defaults", "Cancel", "Apply"):
         assert label in dlg_src, f"Missing '{label}' in AuthoringSettingsDialog"
 
-    # Burn Disc sidebar button & opener
+    # Integrated Burn Disc tab & sidebar button + opener
+    from sacd_studio.ui.tabs import BurnTabMixin
+    assert BurnTabMixin is not None
+    burn_tab_src = open(os.path.join(REPO_ROOT, "sacd_studio", "ui", "tabs", "burn_tab.py"), encoding="utf-8").read()
     assert "self.nav_burn" in main_win_src
+    assert "self.view_burn = self._build_burn_view" in main_win_src
+    assert '"burn": (self.view_burn, self.nav_burn)' in main_win_src
     assert "def _open_burn_dialog" in main_win_src
+    assert "self.burn_progress" in burn_tab_src and "self.var_burn_pct" in burn_tab_src and "self.var_burn_status" in burn_tab_src
 
 
 def test_2_streaming_memory_optimization_and_chunk_parity():
@@ -324,11 +330,15 @@ def test_3_disc_burner_drive_detection_capacity_and_commands():
         mac_cmd = build_macos_dvd_burn_cmd(iso_sl, speed="4x", verify=True, eject=False)
         assert mac_cmd[:2] == ["hdiutil", "burn"] and "-verifyburn" in mac_cmd and "-noeject" in mac_cmd
 
-        ps_iso = build_windows_imapi2_iso_script(r"C:\test\album.iso", "drive-id", speed="4x", finalize=True, eject=True)
+        ps_iso = build_windows_imapi2_iso_script(r"C:\test\album.iso", "drive-id", speed="4x", finalize=True, verify=True, eject=True)
         assert "IMAPI2.MsftDiscFormat2Data" in ps_iso and "$fmt.ForceMediaToBeClosed = $true" in ps_iso
+        assert "EmitProgress" in ps_iso and "Console.Out.Flush()" in ps_iso
+        assert "$stream.Dispose()" in ps_iso and "-WarningAction SilentlyContinue" in ps_iso
+        assert "VERIFIED:OK:" in ps_iso and "OutputEncoding = [System.Text.Encoding]::UTF8" in ps_iso
 
         ps_cd = build_windows_imapi2_cd_script([r"C:\t1.wav", r"C:\t2.wav"], "drive-id", speed="2x", finalize=True)
         assert "IMAPI2.MsftDiscFormat2TrackAtOnce" in ps_cd and "$tao.AddAudioTrack" in ps_cd
+        assert "-WarningAction SilentlyContinue" in ps_cd and "OutputEncoding = [System.Text.Encoding]::UTF8" in ps_cd
 
         # Audio CD capacity check on WAV folder
         cd_dir = os.path.join(tmp, "cd_wavs")
