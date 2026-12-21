@@ -151,6 +151,16 @@ class BatchTabMixin:
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=TEXT_MUTED,
             font=ctk.CTkFont(family="Segoe UI", size=11), command=self._batch_clear_done,
         ).pack(side="right", padx=(0, 5))
+        ctk.CTkButton(
+            orow1, text="↓", width=30, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), command=lambda: self._batch_move_selected(1),
+        ).pack(side="right", padx=(0, 5))
+        ctk.CTkButton(
+            orow1, text="↑", width=30, height=30, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), command=lambda: self._batch_move_selected(-1),
+        ).pack(side="right", padx=(0, 4))
 
         self.batch_opts_summary_row = ctk.CTkFrame(opt_card, fg_color="transparent")
         self.batch_opts_summary_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 6))
@@ -935,3 +945,28 @@ class BatchTabMixin:
                 "Batch Queue Complete",
                 f"Batch processing finished.\nCompleted: {ok_count}\nFailed: {fail_count}",
             )
+
+    def _batch_move_selected(self, delta: int):
+        if self.batch_running:
+            return
+        sel = sorted((int(i) for i in self.batch_tree.selection() if i.isdigit()))
+        if not sel:
+            return
+        jobs = self.batch_jobs
+        new_sel = []
+        if delta < 0:
+            for idx in sel:
+                if idx > 0 and (idx - 1) not in new_sel:
+                    jobs[idx - 1], jobs[idx] = jobs[idx], jobs[idx - 1]
+                    new_sel.append(idx - 1)
+                else:
+                    new_sel.append(idx)
+        else:
+            for idx in reversed(sel):
+                if idx < len(jobs) - 1 and (idx + 1) not in new_sel:
+                    jobs[idx + 1], jobs[idx] = jobs[idx], jobs[idx + 1]
+                    new_sel.append(idx + 1)
+                else:
+                    new_sel.append(idx)
+        self._refresh_batch_tree()
+        self.batch_tree.selection_set([str(i) for i in sorted(new_sel)])

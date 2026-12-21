@@ -141,6 +141,13 @@ class CreateTabMixin:
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._open_create_spectrum,
         )
+        self.btn_preflight = ctk.CTkButton(
+            actions, text="Pre-Flight", width=78, height=32, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, text_color=BADGE_FG,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=self._run_create_preflight,
+        )
+        self.btn_preflight.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             actions, text="↑", width=30, height=32, corner_radius=8,
             fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=lambda: self._move_selected(-1),
@@ -1247,3 +1254,54 @@ class CreateTabMixin:
             sz_mb = os.path.getsize(out_path) / (1024 * 1024)
             self.var_status.set(f"100% — Built {os.path.basename(out_path)} ({sz_mb:.2f} MB){extra_note}")
             messagebox.showinfo("Success", f"SACD ISO created successfully:\n{out_path}{extra_note}")
+
+    def _run_create_preflight(self):
+        if self.building:
+            return
+        entries = self.stereo_entries if self.active_tab == "stereo" else self.mch_entries
+        if not entries:
+            messagebox.showinfo("No Tracks", "Add one or more tracks before running the Pre-Flight check.", parent=self)
+            return
+        from sacd_studio.dsp.preflight import format_preflight_report, run_tracks_preflight
+
+        tracks = [e.track for e in entries if getattr(e, "track", None) is not None]
+        self.btn_preflight.configure(state="disabled", text="Checking...")
+        self.var_status.set("Running Pre-Flight loudness / True-Peak / DC offset check...")
+
+        def on_prog(step, total, msg):
+            pct = int(round(100.0 * float(step) / max(1.0, float(total))))
+            if self.winfo_exists():
+                self.after(0, lambda p=pct, m=msg: self.var_status.set(f"{p}% — {m}"))
+
+        def worker():
+            try:
+                rep = run_tracks_preflight(tracks, progress_cb=on_prog)
+                txt = format_preflight_report(rep)
+                if self.winfo_exists():
+                    self.after(0, lambda r=rep, t=txt: _show(r, t))
+            except Exception as exc:
+                if self.winfo_exists():
+                    self.after(0, lambda e=str(exc): _show_err(e))
+
+        def _show(rep, txt):
+            self.btn_preflight.configure(state="normal", text="Pre-Flight")
+            self.var_status.set(
+                f"Pre-Flight complete: {'CLEAN (0 warnings)' if rep.passed else f'{rep.warning_count} warning(s) found'}."
+            )
+            win = ctk.CTkToplevel(self)
+            win.title("Pre-Flight Loudness & True-Peak Report")
+            win.geometry("820x480")
+            win.configure(fg_color=BG_CARD)
+            win.transient(self)
+            box = ctk.CTkTextbox(win, fg_color=BG_INPUT, border_color=BORDER, border_width=1, text_color=TEXT_MAIN, font=ctk.CTkFont(family="Consolas", size=11))
+            box.pack(fill="both", expand=True, padx=14, pady=(14, 10))
+            box.insert("1.0", txt)
+            box.configure(state="disabled")
+            ctk.CTkButton(win, text="Close", width=96, height=30, corner_radius=8, fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER, command=win.destroy).pack(pady=(0, 12))
+
+        def _show_err(err):
+            self.btn_preflight.configure(state="normal", text="Pre-Flight")
+            self.var_status.set(f"Pre-Flight failed: {err}")
+            messagebox.showerror("Pre-Flight Error", err, parent=self)
+
+        threading.Thread(target=worker, daemon=True).start()

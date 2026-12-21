@@ -1,4 +1,4 @@
-name: Build Portable Windows EXE
+name: Build & Release (Windows / Linux / macOS)
 
 on:
   push:
@@ -9,6 +9,7 @@ on:
       - "v1.30"
       - "v1.40"
       - "v1.50"
+      - "v1.60"
     tags:
       - "v*"
   workflow_dispatch:
@@ -65,8 +66,11 @@ jobs:
             throw "ffmpeg.exe must NOT be placed inside bin/ before PyInstaller packaging."
           }
 
-      - name: Run full pytest suite (v1.20 + v1.30 + v1.40 + v1.50+)
+      - name: Run full pytest suite
         run: pytest -v
+
+      - name: Run GUI startup smoke test
+        run: python scripts/gui_smoke_test.py
 
       - name: Compile portable SACD Studio.exe
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -99,16 +103,134 @@ jobs:
             dist/SACD Studio.exe.sha256
           if-no-files-found: error
 
-      - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system build & headless GUI tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc xvfb python3-tk ffmpeg wavpack
+
+      - name: Install Python dependencies, pytest & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Build native libsdm5.so
+        run: python scripts/build_native.py
+
+      - name: Fetch & SHA-256 verify cladst (best effort)
+        run: python scripts/fetch_tools.py || echo "Skipping optional tool fetch"
+
+      - name: Run full pytest suite
+        run: pytest -v
+
+      - name: Run headless GUI startup smoke test (Xvfb)
+        run: xvfb-run -a python scripts/gui_smoke_test.py
+
+      - name: Package portable Linux build
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed \
+            --name "SACD-Studio-linux-x86_64" \
+            --add-data "icon.ico:." \
+            --add-data "bin:bin" \
+            --collect-all customtkinter \
+            --collect-submodules sacd_studio \
+            gui.py
+          tar -C dist -czf "dist/SACD-Studio-linux-x86_64.tar.gz" "SACD-Studio-linux-x86_64"
+          (cd dist && sha256sum "SACD-Studio-linux-x86_64.tar.gz" > "SACD-Studio-linux-x86_64.tar.gz.sha256")
+          cat "dist/SACD-Studio-linux-x86_64.tar.gz.sha256"
+
+      - name: Upload Linux artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SACD-Studio-${{ github.ref_name }}-Linux-x86_64
+          path: |
+            dist/SACD-Studio-linux-x86_64.tar.gz
+            dist/SACD-Studio-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install system tools (FFmpeg, WavPack)
+        run: brew install ffmpeg wavpack
+
+      - name: Install Python dependencies, pytest & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Build native libsdm5.dylib
+        run: python scripts/build_native.py
+
+      - name: Fetch & SHA-256 verify cladst (best effort)
+        run: python scripts/fetch_tools.py || echo "Skipping optional tool fetch"
+
+      - name: Run full pytest suite
+        run: pytest -v
+
+      - name: Package portable macOS build
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed \
+            --name "SACD-Studio-macos" \
+            --add-data "icon.ico:." \
+            --add-data "bin:bin" \
+            --collect-all customtkinter \
+            --collect-submodules sacd_studio \
+            gui.py
+          tar -C dist -czf "dist/SACD-Studio-macos.tar.gz" "SACD-Studio-macos"
+          (cd dist && shasum -a 256 "SACD-Studio-macos.tar.gz" > "SACD-Studio-macos.tar.gz.sha256")
+          cat "dist/SACD-Studio-macos.tar.gz.sha256"
+
+      - name: Upload macOS artifact
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SACD-Studio-${{ github.ref_name }}-macOS
+          path: |
+            dist/SACD-Studio-macos.tar.gz
+            dist/SACD-Studio-macos.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-linux, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "dist\SACD Studio.exe" "dist\SACD Studio.exe.sha256" --clobber
-          } else {
-            gh release create $tag "dist\SACD Studio.exe" "dist\SACD Studio.exe.sha256" --title "SACD Studio $tag" --generate-notes
-          }
+          ls -lh release_assets
+          TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release_assets/* --clobber
+          else
+            gh release create "$TAG" release_assets/* --title "SACD Studio $TAG" --generate-notes
+          fi

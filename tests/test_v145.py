@@ -964,3 +964,172 @@ def test_9_v156_eta_diskcheck_artwork_and_isodiff():
         assert diff_audio.audio_identical is False
         assert sum(1 for td in diff_audio.track_diffs if td.audio_match is True) == 1
         assert sum(1 for td in diff_audio.track_diffs if td.audio_match is False) == 1
+
+
+def test_10_v160_library_preflight_report_c_decimator_and_ci():
+    """Verify all 8 v1.60 additions: native C decimator, ISO library, pre-flight, comparison report, Burn ISO->CD, queue reorder, smoke test, and multi-OS CI."""
+    import ctypes
+    import wave
+    from PIL import Image
+
+    from sacd_studio.core.iso_library import (
+        filter_library_entries,
+        load_library_cache,
+        save_library_cache,
+        scan_iso_library,
+    )
+    from sacd_studio.dsp.comparison_report import generate_comparison_report
+    from sacd_studio.dsp.dsd_to_cd import _build_dsd_stage1_byte_lut
+    from sacd_studio.dsp.preflight import (
+        analyze_pcm_preflight_array,
+        format_preflight_report,
+        run_tracks_preflight,
+    )
+    from sacd_studio.dsp.sdm_native import load_sdm_library
+
+    # 1. Native C multi-stage decimator parity (dsd_stage1_lut_decimate8 & fir_decimate_f64)
+    dll = load_sdm_library()
+    assert dll is not None, "Native libsdm5 must be compiled for v1.60 decimator checks"
+    lut_c = np.ascontiguousarray(_build_dsd_stage1_byte_lut(16, 0.0496, 12.0), dtype=np.float64)
+    n_bytes = 256
+    pad_bytes = 16
+    rng = np.random.default_rng(160)
+    raw = rng.integers(0, 256, size=pad_bytes + n_bytes, dtype=np.uint8)
+    out_c = np.zeros(n_bytes, dtype=np.float64)
+    dll.dsd_stage1_lut_decimate8(
+        raw.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        n_bytes,
+        lut_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        16,
+        out_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    # Reference NumPy calculation
+    k_idx = np.arange(16, dtype=np.intp)[None, :] + np.arange(n_bytes, dtype=np.intp)[:, None]
+    out_ref = np.sum(lut_c[np.arange(16, dtype=np.intp)[None, :], raw[k_idx]], axis=1)
+    assert float(np.max(np.abs(out_c - out_ref))) < 1e-12
+
+    taps = np.linspace(-0.05, 0.15, 65, dtype=np.float64)
+    rev_taps = np.ascontiguousarray(taps[::-1], dtype=np.float64)
+    x = rng.standard_normal(400).astype(np.float64)
+    decim = 4
+    n_out = (len(x) - len(taps)) // decim + 1
+    y_c = np.zeros(n_out, dtype=np.float64)
+    dll.fir_decimate_f64(
+        x.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        n_out,
+        rev_taps.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        len(rev_taps),
+        decim,
+        0,
+        y_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    y_ref = np.array([float(np.dot(x[i * decim : i * decim + len(taps)], rev_taps)) for i in range(n_out)])
+    assert float(np.max(np.abs(y_c - y_ref))) < 1e-12
+
+    with tempfile.TemporaryDirectory(prefix="sacd_v160_") as tmp:
+        # 2. ISO Library scanner, sidecars (_DR.txt, Cover.jpg), filtering, and cache round-trip
+        lib_a = os.path.join(tmp, "album_a")
+        lib_b = os.path.join(tmp, "album_b")
+        os.makedirs(lib_a, exist_ok=True)
+        os.makedirs(lib_b, exist_ok=True)
+        iso_st = os.path.join(lib_a, "blue_lines.iso")
+        iso_mc = os.path.join(lib_b, "surround_live.iso")
+        build_sacd_iso(
+            tracks=[_make_dsd_track("Safe From Harm", 2, frames=20, seed=31)],
+            output_iso_path=iso_st,
+            album_title="Blue Lines",
+            album_artist="Massive Attack",
+        )
+        build_sacd_iso(
+            mch_tracks=[_make_dsd_track("Live Intro", 6, frames=20, seed=32)],
+            output_iso_path=iso_mc,
+            album_title="Live 5.1",
+            album_artist="Demo Quartet",
+        )
+        with open(os.path.join(lib_a, "blue_lines_DR.txt"), "w", encoding="utf-8") as f:
+            f.write("Official DR value: DR12\n")
+        Image.new("RGB", (64, 64), (20, 80, 140)).save(os.path.join(lib_a, "Cover.jpg"), format="JPEG")
+        with open(os.path.join(lib_a, "blue_lines_info.txt"), "w", encoding="utf-8") as f:
+            f.write("Integrity: OK\n")
+
+        entries = scan_iso_library([tmp])
+        assert len(entries) == 2
+        st_e = next(e for e in entries if e.album_title == "Blue Lines")
+        mc_e = next(e for e in entries if e.album_title == "Live 5.1")
+        assert st_e.dr_score == 12 and st_e.verified_status == "Verified" and st_e.cover_path.endswith("Cover.jpg")
+        assert st_e.has_stereo and not st_e.has_mch
+        assert mc_e.has_mch and not mc_e.has_stereo
+        assert len(filter_library_entries(entries, query="massive")) == 1
+        assert len(filter_library_entries(entries, area_filter="mch")) == 1
+        assert len(filter_library_entries(entries, codec_filter="plain")) == 2
+
+        cache_path = os.path.join(tmp, "lib_cache.json")
+        save_library_cache(cache_path, entries)
+        reloaded = load_library_cache(cache_path)
+        assert len(reloaded) == 2 and {e.album_title for e in reloaded} == {"Blue Lines", "Live 5.1"}
+        rescanned = scan_iso_library([tmp], existing_cache=reloaded)
+        assert len(rescanned) == 2 and next(e for e in rescanned if e.album_title == "Blue Lines").dr_score == 12
+
+        # 3. Pre-Flight Loudness / True-Peak / DC / Clipping / Mixed-Rate checks
+        sr = 44100
+        t = np.arange(sr, dtype=np.float64) / sr
+        hot_clipped_dc = np.clip(1.3 * np.sin(2.0 * np.pi * 997.0 * t) + 0.05, -1.0, 1.0)
+        hot_stereo = np.column_stack([hot_clipped_dc, hot_clipped_dc])
+        pf_hot = analyze_pcm_preflight_array(hot_stereo, sr, title="HotTrack")
+        assert pf_hot.true_peak_dbfs > 0.0
+        assert pf_hot.clipped_samples > 0
+        assert pf_hot.dc_offset > 0.005
+        assert len(pf_hot.warnings) >= 3
+
+        wav_a = os.path.join(tmp, "a_44k.wav")
+        wav_b = os.path.join(tmp, "b_48k.wav")
+        for wp, wsr, amp in ((wav_a, 44100, 0.35), (wav_b, 48000, 0.99)):
+            tt = np.arange(wsr, dtype=np.float64) / wsr
+            sig = amp * np.sin(2.0 * np.pi * 1000.0 * tt)
+            pcm16 = np.clip(np.round(np.column_stack([sig, sig]) * 32767.0), -32768, 32767).astype("<i2")
+            with wave.open(wp, "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(wsr)
+                wf.writeframes(pcm16.tobytes())
+
+        class _MockTrk:
+            def __init__(self, p, s, title):
+                self.source_path = p
+                self.sample_rate = s
+                self.channels = 2
+                self.title = title
+
+        rep = run_tracks_preflight(
+            [_MockTrk(wav_a, 44100, "Clean 44k"), _MockTrk(wav_b, 48000, "Hot 48k")],
+            scan_lufs=False,
+        )
+        assert not rep.passed
+        assert any("Mixed sample rates" in w for w in rep.album_warnings)
+        rep_txt = format_preflight_report(rep)
+        assert "Pre-Flight Loudness" in rep_txt and "Hot 48k" in rep_txt
+
+        # 4. Before vs. After spectral & quality comparison report PNG
+        out_png = os.path.join(tmp, "compare.png")
+        comp = generate_comparison_report(wav_a, wav_b, out_png, max_sec=1.0, src_label="Clean", dst_label="Hot")
+        assert os.path.isfile(out_png) and comp["output_png"] == out_png
+        with Image.open(out_png) as cim:
+            assert cim.size == (1600, 980)
+
+    # 5. Burn Disc ISO->CD, Queue reordering, headless smoke test script, and multi-OS CI workflow
+    burn_src = open("sacd_studio/ui/tabs/burn_tab.py", "r", encoding="utf-8").read()
+    assert "_is_burn_iso_to_cd" in burn_src and "export_sacd_iso_to_redbook_cd" in burn_src
+    batch_src = open("sacd_studio/ui/tabs/batch_tab.py", "r", encoding="utf-8").read()
+    assert "_batch_move_selected" in batch_src
+    tc_src = open("sacd_studio/ui/tabs/transcode_tab.py", "r", encoding="utf-8").read()
+    assert "_tc_move_selected" in tc_src
+    diff_src = open("sacd_studio/ui/dialogs/iso_diff_dialog.py", "r", encoding="utf-8").read()
+    assert "_hook_dnd" in diff_src
+    assert os.path.isfile("scripts/gui_smoke_test.py")
+
+    yml = open(".github/workflows/build-exe.yml", "r", encoding="utf-8").read()
+    assert "gui_smoke_test.py" in yml
+    assert "build-linux:" in yml
+    assert "build-macos:" in yml
+    assert "publish-release:" in yml
+

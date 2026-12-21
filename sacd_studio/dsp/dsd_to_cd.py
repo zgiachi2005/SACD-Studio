@@ -5,6 +5,7 @@ by 22.05 kHz), ITU-R BS.775 2.0 downmix, 4x True Peak measurement, SACD gain/cli
 stateful TPDF / noise-shaped TPDF dithering, and exact 588-sample CD-DA sector alignment.
 """
 
+import ctypes
 import math
 import subprocess
 from functools import lru_cache
@@ -13,6 +14,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 
 from sacd_studio.dsp.mastering import apply_soft_clipper
+from sacd_studio.dsp.sdm_native import load_sdm_library
 from sacd_studio.services.tools_manager import find_tool_binary
 
 CD_SAMPLE_RATE = 44100
@@ -107,6 +109,7 @@ class StreamingFirDecimator:
 
     def __init__(self, taps: np.ndarray, factor: int, channels: int = 2):
         self.taps = np.asarray(taps, dtype=np.float64)
+        self._rev_taps = np.ascontiguousarray(self.taps[::-1], dtype=np.float64)
         self.factor = max(1, int(factor))
         self.channels = max(1, int(channels))
         self.half = len(self.taps) // 2
@@ -152,16 +155,38 @@ class StreamingFirDecimator:
                 self._phase = 0
             return np.empty((0, self.channels), dtype=np.float64)
 
-        out_list = []
-        for c in range(self.channels):
-            conv = np.convolve(work[:, c], self.taps, mode="valid")
-            out_list.append(conv[idx_start :: self.factor])
-        n_out = len(out_list[0])
+        n_out = (n_valid - idx_start + self.factor - 1) // self.factor
+        dll = load_sdm_library()
+        use_c = dll is not None and hasattr(dll, "fir_decimate_f64")
+        if use_c:
+            out_arr = np.empty((n_out, self.channels), dtype=np.float64)
+            taps_ptr = self._rev_taps.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            n_taps = len(self._rev_taps)
+            for c in range(self.channels):
+                col = np.ascontiguousarray(work[:, c], dtype=np.float64)
+                dst = np.empty(n_out, dtype=np.float64)
+                dll.fir_decimate_f64(
+                    col.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    n_out,
+                    taps_ptr,
+                    n_taps,
+                    self.factor,
+                    idx_start,
+                    dst.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+                out_arr[:, c] = dst
+            res = out_arr
+        else:
+            out_list = []
+            for c in range(self.channels):
+                conv = np.convolve(work[:, c], self.taps, mode="valid")
+                out_list.append(conv[idx_start :: self.factor])
+            res = np.column_stack(out_list)
         if is_last:
             self._phase = 0
         else:
             self._phase = (idx_start + n_out * self.factor) - n_valid
-        return np.column_stack(out_list)
+        return res
 
 
 class StreamingDsdToCdDecimator:
@@ -222,13 +247,28 @@ class StreamingDsdToCdDecimator:
             return np.empty((0, self.channels), dtype=np.float64)
 
         out = np.zeros((n_out, self.channels), dtype=np.float64)
-        lut = self._lut
-        for c in range(self.channels):
-            w = work_list[c]
-            acc = np.zeros(n_out, dtype=np.float64)
-            for bi in range(k_len):
-                acc += lut[bi, w[bi : bi + n_out]]
-            out[:, c] = acc
+        lut = np.ascontiguousarray(self._lut, dtype=np.float64)
+        dll = load_sdm_library()
+        if dll is not None and hasattr(dll, "dsd_stage1_lut_decimate8"):
+            lut_ptr = lut.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            for c in range(self.channels):
+                w = np.ascontiguousarray(work_list[c], dtype=np.uint8)
+                dst = np.empty(n_out, dtype=np.float64)
+                dll.dsd_stage1_lut_decimate8(
+                    w.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    n_out,
+                    lut_ptr,
+                    k_len,
+                    dst.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+                out[:, c] = dst
+        else:
+            for c in range(self.channels):
+                w = work_list[c]
+                acc = np.zeros(n_out, dtype=np.float64)
+                for bi in range(k_len):
+                    acc += lut[bi, w[bi : bi + n_out]]
+                out[:, c] = acc
 
         if is_last:
             self._byte_hist = [bytearray(b"\x69" * self._left_pad) for _ in range(self.channels)]

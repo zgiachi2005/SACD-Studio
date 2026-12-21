@@ -55,6 +55,7 @@ class IsoDiffDialog(ctk.CTkToplevel):
         root.pack(fill="both", expand=True, padx=16, pady=16)
         root.columnconfigure(0, weight=1)
         root.rowconfigure(2, weight=1)
+        self._hook_dnd()
 
         # File pickers card
         top = ctk.CTkFrame(root, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
@@ -262,3 +263,30 @@ class IsoDiffDialog(ctk.CTkToplevel):
         with open(out, "w", encoding="utf-8") as f:
             f.write(format_iso_diff_report(self._report))
         self.var_status.set(f"Exported diff report: {os.path.basename(out)}")
+
+    def _hook_dnd(self):
+        try:
+            import windnd
+        except ImportError:
+            return
+
+        def _on_drop(raw_files):
+            isos = []
+            for item in raw_files:
+                p = item.decode("mbcs", errors="replace") if isinstance(item, bytes) else str(item)
+                if os.path.isfile(p) and p.lower().endswith(".iso"):
+                    isos.append(p)
+            if not isos:
+                return
+            if len(isos) >= 2:
+                self.var_iso_a.set(isos[0])
+                self.var_iso_b.set(isos[1])
+            elif not self.var_iso_a.get().strip():
+                self.var_iso_a.set(isos[0])
+            else:
+                self.var_iso_b.set(isos[0])
+
+        try:
+            windnd.hook_dropfiles(self, func=_on_drop)
+        except Exception:
+            pass

@@ -1,11 +1,16 @@
 """Integrated Burn Optical Disc workspace tab mixin (SACD-R .iso & Red Book Audio CD)."""
 
+import os
+import tempfile
 import threading
 from tkinter import filedialog, messagebox
 from typing import List, Optional
 
 import customtkinter as ctk
 
+from sacd_studio.core.cd_exporter import CdExportCancelledError, export_sacd_iso_to_redbook_cd
+from sacd_studio.core.disk_check import check_disk_space, estimate_cd_export_bytes
+from sacd_studio.core.sacd_extractor import inspect_sacd_iso
 from sacd_studio.services.disc_burner import (
     BURN_SPEED_OPTIONS,
     BurnCancelledError,
@@ -28,6 +33,9 @@ from sacd_studio.ui.theme import (
     BTN_DANGER_HOVER,
     BTN_SEC,
     BTN_SEC_HOVER,
+    CD_CLIP_GUARD_GUI_MAP,
+    CD_DITHER_GUI_MAP,
+    CD_GAIN_GUI_MAP,
     OK_GREEN,
     TEXT_DANGER,
     TEXT_DIM,
@@ -138,7 +146,33 @@ class BurnTabMixin:
             text_color=TEXT_DIM,
             anchor="w",
         )
-        self.lbl_burn_capacity.grid(row=1, column=0, columnspan=3, padx=16, pady=(0, 12), sticky="ew")
+        self.lbl_burn_capacity.grid(row=1, column=0, columnspan=3, padx=16, pady=(0, 8), sticky="ew")
+
+        self.burn_iso_cd_row = ctk.CTkFrame(src_card, fg_color="transparent")
+        self.burn_iso_cd_row.grid(row=2, column=0, columnspan=3, padx=16, pady=(0, 12), sticky="ew")
+        ctk.CTkLabel(
+            self.burn_iso_cd_row, text="Auto-Convert ISO → Red Book CD:",
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"), text_color=BADGE_FG,
+        ).pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(self.burn_iso_cd_row, text="Gain:", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        self.opt_burn_cd_gain = ctk.CTkOptionMenu(
+            self.burn_iso_cd_row, variable=self.var_burn_cd_gain,
+            values=list(CD_GAIN_GUI_MAP.keys()), width=136, height=26, fg_color=BG_INPUT, button_color=BTN_SEC,
+        )
+        self.opt_burn_cd_gain.pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(self.burn_iso_cd_row, text="Dither:", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        self.opt_burn_cd_dither = ctk.CTkOptionMenu(
+            self.burn_iso_cd_row, variable=self.var_burn_cd_dither,
+            values=list(CD_DITHER_GUI_MAP.keys()), width=116, height=26, fg_color=BG_INPUT, button_color=BTN_SEC,
+        )
+        self.opt_burn_cd_dither.pack(side="left", padx=(0, 10))
+        ctk.CTkLabel(self.burn_iso_cd_row, text="Clip Guard:", font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack(side="left", padx=(0, 4))
+        self.opt_burn_cd_cg = ctk.CTkOptionMenu(
+            self.burn_iso_cd_row, variable=self.var_burn_cd_clip_guard,
+            values=list(CD_CLIP_GUARD_GUI_MAP.keys()), width=164, height=26, fg_color=BG_INPUT, button_color=BTN_SEC,
+        )
+        self.opt_burn_cd_cg.pack(side="left")
+        self.burn_iso_cd_row.grid_remove()
 
         # Optical drive & burn options card
         opt_card = ctk.CTkFrame(page, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
@@ -339,7 +373,7 @@ class BurnTabMixin:
 
     def _on_burn_mode_change(self):
         if self._burn_mode_key() == "audio_cd":
-            self.lbl_burn_src.configure(text="CUE / WAV:")
+            self.lbl_burn_src.configure(text="CUE / WAV / ISO:")
         else:
             self.lbl_burn_src.configure(text="ISO Image:")
         self._update_burn_capacity()
@@ -355,8 +389,8 @@ class BurnTabMixin:
         if self._burn_mode_key() == "audio_cd":
             path = filedialog.askopenfilename(
                 parent=self,
-                title="Select Audio CD CUE Sheet",
-                filetypes=[("CUE Sheets & WAV", "*.cue *.wav"), ("All Files", "*.*")],
+                title="Select Audio CD CUE Sheet, WAV, or SACD ISO",
+                filetypes=[("CUE, WAV & SACD ISO", "*.cue *.wav *.iso"), ("All Files", "*.*")],
             )
             if not path:
                 path = filedialog.askdirectory(parent=self, title="Or Select WAV Folder for Audio CD")
@@ -376,11 +410,32 @@ class BurnTabMixin:
                 return d
         return self._burn_drives[0] if self._burn_drives else None
 
+    def _is_burn_iso_to_cd(self) -> bool:
+        src = self.var_burn_source.get().strip().lower()
+        return self._burn_mode_key() == "audio_cd" and src.endswith(".iso")
+
     def _update_burn_capacity(self):
         src = self.var_burn_source.get().strip()
+        is_iso_cd = self._is_burn_iso_to_cd()
+        if hasattr(self, "burn_iso_cd_row"):
+            if is_iso_cd:
+                self.burn_iso_cd_row.grid()
+            else:
+                self.burn_iso_cd_row.grid_remove()
         if not src:
             self.var_burn_capacity.set("Select a source file or folder to verify disc capacity.")
             self.lbl_burn_capacity.configure(text_color=TEXT_DIM)
+            return
+        if is_iso_cd:
+            if not os.path.isfile(src):
+                self.var_burn_capacity.set("SACD ISO file not found.")
+                self.lbl_burn_capacity.configure(text_color=WARN_AMBER)
+            else:
+                sz_gb = os.path.getsize(src) / (1024 ** 3)
+                self.var_burn_capacity.set(
+                    f"SACD ISO ({sz_gb:.2f} GiB) — will auto-convert to Red Book Audio CD (16-bit / 44.1 kHz + CUE) before burning."
+                )
+                self.lbl_burn_capacity.configure(text_color=OK_GREEN)
             return
         ok, msg = check_media_capacity(src, self._burn_mode_key(), self._selected_burn_drive())
         self.var_burn_capacity.set(msg)
@@ -436,11 +491,41 @@ class BurnTabMixin:
             return
         src = self.var_burn_source.get().strip()
         mode = self._burn_mode_key()
-        ok, msg = check_media_capacity(src, mode, self._selected_burn_drive())
-        if not ok:
-            messagebox.showwarning("Disc Capacity / Source Error", msg, parent=self)
-            return
+        is_iso_cd = self._is_burn_iso_to_cd()
         drive = self._selected_burn_drive()
+
+        if is_iso_cd:
+            if not os.path.isfile(src):
+                messagebox.showwarning("Source Not Found", f"SACD ISO not found:\n{src}", parent=self)
+                return
+            try:
+                disc = inspect_sacd_iso(src)
+                if not disc.areas:
+                    raise ValueError("No playable audio areas found in SACD ISO.")
+                area = next((a for a in disc.areas if not a.is_multichannel), disc.areas[0])
+                durs = [float(getattr(t, "duration_sec", 0.0) or 0.0) for t in area.tracks]
+                tot_d = sum(durs)
+                if tot_d > 80.0 * 60.0:
+                    if not messagebox.askyesno(
+                        "CD-R Length Warning",
+                        f"Selected area is {tot_d / 60.0:.1f} min long, which exceeds a standard 80-minute CD-R.\nContinue converting anyway?",
+                        parent=self,
+                    ):
+                        return
+                est_out, est_tmp = estimate_cd_export_bytes(tot_d, max(durs, default=0.0))
+                dcheck = check_disk_space(tempfile.gettempdir(), est_out + est_tmp, 0)
+                if not dcheck.ok:
+                    if not messagebox.askyesno("Low Disk Space Warning", f"{dcheck.message}\n\nContinue anyway?", parent=self):
+                        return
+            except Exception as exc:
+                messagebox.showerror("Invalid SACD ISO", str(exc), parent=self)
+                return
+        else:
+            ok, msg = check_media_capacity(src, mode, drive)
+            if not ok:
+                messagebox.showwarning("Disc Capacity / Source Error", msg, parent=self)
+                return
+
         drive_id = drive.id if drive else ""
         if not drive_id:
             if not messagebox.askyesno(
@@ -454,11 +539,14 @@ class BurnTabMixin:
         self._set_burn_busy(True)
         self.burn_progress.set(0.0)
         self.var_burn_pct.set("0%")
-        self.var_burn_status.set("Starting burn...")
+        self.var_burn_status.set("Converting SACD ISO to Red Book CD..." if is_iso_cd else "Starting burn...")
         speed = self.var_burn_speed.get()
         finalize = bool(self.var_burn_finalize.get())
         verify = bool(self.var_burn_verify.get())
         eject = bool(self.var_burn_eject.get())
+        cd_gain = CD_GAIN_GUI_MAP.get(self.var_burn_cd_gain.get(), 6.0)
+        cd_dither = CD_DITHER_GUI_MAP.get(self.var_burn_cd_dither.get(), "tpdf")
+        cd_cg = CD_CLIP_GUARD_GUI_MAP.get(self.var_burn_cd_clip_guard.get(), "auto_safe")
 
         def progress_cb(frac: float, text: str):
             clamped = max(0.0, min(1.0, float(frac)))
@@ -484,7 +572,37 @@ class BurnTabMixin:
 
         def worker():
             try:
-                if mode == "audio_cd":
+                if is_iso_cd:
+                    log_cb(f"Auto-converting SACD ISO -> Red Book Audio CD (16-bit / 44.1 kHz, {cd_gain:+.0f} dB, dither={cd_dither})...")
+                    with tempfile.TemporaryDirectory(prefix="sacd_burncd_") as tmp_cd:
+                        exp = export_sacd_iso_to_redbook_cd(
+                            iso_path=src,
+                            output_dir=tmp_cd,
+                            gain_db=cd_gain,
+                            dither_mode=cd_dither,
+                            clip_guard=cd_cg,
+                            generate_cue=True,
+                            progress_cb=lambda s, tot, m: progress_cb(0.45 * (float(s) / max(1.0, float(tot))), f"[Convert] {m}"),
+                            cancel_event=self.burn_cancel,
+                        )
+                        cue_p = str(exp.get("cue_path") or tmp_cd)
+                        ok_cd, cap_msg = check_media_capacity(cue_p, "audio_cd", drive)
+                        log_cb(f"Conversion complete ({len(exp.get('wav_files', []))} track(s), {exp.get('effective_gain_db', 0.0):+.2f} dB): {cap_msg}")
+                        if not ok_cd:
+                            raise ValueError(cap_msg)
+                        res = burn_audio_cd(
+                            cue_p,
+                            drive_id=drive_id,
+                            speed=speed,
+                            finalize=finalize,
+                            verify=verify,
+                            eject=eject,
+                            progress_cb=lambda f, m: progress_cb(0.45 + 0.55 * float(f), m),
+                            status_cb=status_cb,
+                            log_cb=log_cb,
+                            cancel_event=self.burn_cancel,
+                        )
+                elif mode == "audio_cd":
                     res = burn_audio_cd(
                         src,
                         drive_id=drive_id,
@@ -512,7 +630,7 @@ class BurnTabMixin:
                     )
                 if self.winfo_exists():
                     self.after(0, lambda r=res: self._on_burn_done(r))
-            except BurnCancelledError as exc:
+            except (BurnCancelledError, CdExportCancelledError) as exc:
                 if self.winfo_exists():
                     self.after(0, lambda m=str(exc): self._on_burn_error(m, cancelled=True))
             except Exception as exc:

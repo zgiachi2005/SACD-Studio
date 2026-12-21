@@ -108,6 +108,18 @@ class TranscodeTabMixin:
             font=ctk.CTkFont(family="Segoe UI", size=12),
             command=self._tc_clear_files,
         ).grid(row=0, column=3, padx=4, pady=10)
+        ctk.CTkButton(
+            tb_card, text="↑", width=32, height=32, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=lambda: self._tc_move_selected(-1),
+        ).grid(row=0, column=4, padx=(6, 2), pady=10)
+        ctk.CTkButton(
+            tb_card, text="↓", width=32, height=32, corner_radius=8,
+            fg_color=BTN_SEC, hover_color=BTN_SEC_HOVER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            command=lambda: self._tc_move_selected(1),
+        ).grid(row=0, column=5, padx=(2, 6), pady=10)
 
         self.var_tc_count = getattr(self, "var_tc_count", None) or ctk.StringVar(value="0 file(s) queued")
         ctk.CTkLabel(
@@ -116,7 +128,7 @@ class TranscodeTabMixin:
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
             text_color=BADGE_FG,
             anchor="e",
-        ).grid(row=0, column=4, sticky="e", padx=(8, 16), pady=10)
+        ).grid(row=0, column=6, sticky="e", padx=(8, 16), pady=10)
 
         # Queued Files Treeview card
         tbl_card = ctk.CTkFrame(page, fg_color=BG_CARD, border_color=BORDER, border_width=1, corner_radius=12)
@@ -682,3 +694,28 @@ class TranscodeTabMixin:
                 self.after(0, _done)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _tc_move_selected(self, delta: int):
+        if self.transcoding:
+            return
+        sel = sorted((int(i) for i in self.transcode_tree.selection() if i.isdigit()))
+        if not sel:
+            return
+        items = self.transcode_items
+        new_sel = []
+        if delta < 0:
+            for idx in sel:
+                if idx > 0 and (idx - 1) not in new_sel:
+                    items[idx - 1], items[idx] = items[idx], items[idx - 1]
+                    new_sel.append(idx - 1)
+                else:
+                    new_sel.append(idx)
+        else:
+            for idx in reversed(sel):
+                if idx < len(items) - 1 and (idx + 1) not in new_sel:
+                    items[idx + 1], items[idx] = items[idx], items[idx + 1]
+                    new_sel.append(idx + 1)
+                else:
+                    new_sel.append(idx)
+        self._refresh_transcode_tree()
+        self.transcode_tree.selection_set([str(i) for i in sorted(new_sel)])

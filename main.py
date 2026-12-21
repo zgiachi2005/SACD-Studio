@@ -598,6 +598,32 @@ def _run_burn_drives(_argv):
         print(f"  - {d.display_label}")
 
 
+def _run_compare_report(argv):
+    parser = argparse.ArgumentParser(prog="main.py compare-report", description="Generate a Before vs. After spectral & quality comparison PNG.")
+    parser.add_argument("source", help="Before / source audio file (e.g. FLAC/WAV)")
+    parser.add_argument("target", help="After / processed audio file (e.g. DSF/FLAC)")
+    parser.add_argument("-o", "--output", required=True, help="Output PNG report path")
+    parser.add_argument("--max-sec", type=float, default=20.0, help="Analysis slice length in seconds (default: 20)")
+    args = parser.parse_args(argv)
+    from sacd_studio.dsp.comparison_report import generate_comparison_report
+
+    res = generate_comparison_report(args.source, args.target, args.output, max_sec=args.max_sec)
+    print(f"Saved comparison report to {res['output_png']}")
+
+
+def _run_preflight(argv):
+    parser = argparse.ArgumentParser(prog="main.py preflight", description="Run batch True-Peak, DC offset, clipping & LUFS pre-flight check.")
+    parser.add_argument("inputs", nargs="+", help="Audio files to check")
+    args = parser.parse_args(argv)
+    from sacd_studio.dsp.preflight import format_preflight_report, run_tracks_preflight
+
+    tracks = _probe_list(args.inputs)
+    rep = run_tracks_preflight(tracks)
+    print(format_preflight_report(rep))
+    if not rep.passed:
+        sys.exit(0)
+
+
 def main():
     if len(sys.argv) <= 1:
         from sacd_studio.ui.main_window import launch_gui
@@ -624,6 +650,10 @@ def main():
         _run_burn_drives(sys.argv[2:])
     elif cmd == "analyze":
         _run_analyze(sys.argv[2:])
+    elif cmd == "compare-report":
+        _run_compare_report(sys.argv[2:])
+    elif cmd == "preflight":
+        _run_preflight(sys.argv[2:])
     elif cmd == "lookup":
         _run_lookup(sys.argv[2:])
     elif cmd == "watch":

@@ -937,5 +937,137 @@ EXPORT size_t dvd_strip_2064_to_2048_verify(
     return errors;
 }
 
+/*
+ * Native C Stage-1 DSD -> fs/8 byte-LUT FIR decimator.
+ * `lut` is row-major (k_len x 256) float64. `src` must have length `n_out + k_len - 1`.
+ */
+EXPORT void dsd_stage1_lut_decimate8(
+    const uint8_t *SDM_RESTRICT src,
+    size_t n_out,
+    const double *SDM_RESTRICT lut,
+    int k_len,
+    double *SDM_RESTRICT out
+) {
+    if (!src || !lut || !out || n_out == 0 || k_len <= 0) {
+        return;
+    }
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
+    if (k_len == 16) {
+        const double *SDM_RESTRICT l0 = lut + 0 * 256;
+        const double *SDM_RESTRICT l1 = lut + 1 * 256;
+        const double *SDM_RESTRICT l2 = lut + 2 * 256;
+        const double *SDM_RESTRICT l3 = lut + 3 * 256;
+        const double *SDM_RESTRICT l4 = lut + 4 * 256;
+        const double *SDM_RESTRICT l5 = lut + 5 * 256;
+        const double *SDM_RESTRICT l6 = lut + 6 * 256;
+        const double *SDM_RESTRICT l7 = lut + 7 * 256;
+        const double *SDM_RESTRICT l8 = lut + 8 * 256;
+        const double *SDM_RESTRICT l9 = lut + 9 * 256;
+        const double *SDM_RESTRICT l10 = lut + 10 * 256;
+        const double *SDM_RESTRICT l11 = lut + 11 * 256;
+        const double *SDM_RESTRICT l12 = lut + 12 * 256;
+        const double *SDM_RESTRICT l13 = lut + 13 * 256;
+        const double *SDM_RESTRICT l14 = lut + 14 * 256;
+        const double *SDM_RESTRICT l15 = lut + 15 * 256;
+        for (size_t i = 0; i < n_out; ++i) {
+            const uint8_t *SDM_RESTRICT p = src + i;
+            double acc0 = l0[p[0]] + l1[p[1]] + l2[p[2]] + l3[p[3]];
+            double acc1 = l4[p[4]] + l5[p[5]] + l6[p[6]] + l7[p[7]];
+            double acc2 = l8[p[8]] + l9[p[9]] + l10[p[10]] + l11[p[11]];
+            double acc3 = l12[p[12]] + l13[p[13]] + l14[p[14]] + l15[p[15]];
+            out[i] = (acc0 + acc1) + (acc2 + acc3);
+        }
+    } else {
+        for (size_t i = 0; i < n_out; ++i) {
+            const uint8_t *SDM_RESTRICT p = src + i;
+            double acc = 0.0;
+            for (int bi = 0; bi < k_len; ++bi) {
+                acc += lut[(size_t)bi * 256u + p[bi]];
+            }
+            out[i] = acc;
+        }
+    }
+    sdm_restore_fp_mode(fp_saved);
+}
 
+static void fir_decimate_f64_scalar(
+    const double *SDM_RESTRICT src,
+    size_t n_out,
+    const double *SDM_RESTRICT rev_taps,
+    int n_taps,
+    int factor,
+    size_t idx_start,
+    double *SDM_RESTRICT out
+) {
+    size_t pos = idx_start;
+    for (size_t k = 0; k < n_out; ++k, pos += (size_t)factor) {
+        const double *SDM_RESTRICT xp = src + pos;
+        double acc = 0.0;
+        for (int j = 0; j < n_taps; ++j) {
+            acc += xp[j] * rev_taps[j];
+        }
+        out[k] = acc;
+    }
+}
 
+#if SDM_HAVE_X86_AVX2_TARGET
+__attribute__((target("avx2,fma")))
+static void fir_decimate_f64_avx2(
+    const double *SDM_RESTRICT src,
+    size_t n_out,
+    const double *SDM_RESTRICT rev_taps,
+    int n_taps,
+    int factor,
+    size_t idx_start,
+    double *SDM_RESTRICT out
+) {
+    size_t pos = idx_start;
+    for (size_t k = 0; k < n_out; ++k, pos += (size_t)factor) {
+        const double *SDM_RESTRICT xp = src + pos;
+        __m256d acc = _mm256_setzero_pd();
+        int j = 0;
+        for (; j + 4 <= n_taps; j += 4) {
+            __m256d vx = _mm256_loadu_pd(xp + j);
+            __m256d vh = _mm256_loadu_pd(rev_taps + j);
+            acc = _mm256_fmadd_pd(vx, vh, acc);
+        }
+        __m128d lo = _mm256_castpd256_pd128(acc);
+        __m128d hi = _mm256_extractf128_pd(acc, 1);
+        __m128d sum2 = _mm_add_pd(lo, hi);
+        __m128d shuf = _mm_unpackhi_pd(sum2, sum2);
+        double total = _mm_cvtsd_f64(_mm_add_sd(sum2, shuf));
+        for (; j < n_taps; ++j) {
+            total += xp[j] * rev_taps[j];
+        }
+        out[k] = total;
+    }
+}
+#endif
+
+/*
+ * Native C polyphase/decimating linear-phase FIR (computes only retained output samples).
+ * `rev_taps` should be reversed taps of length `n_taps` (for symmetric FIRs, identical to `taps`).
+ */
+EXPORT void fir_decimate_f64(
+    const double *src,
+    size_t n_out,
+    const double *rev_taps,
+    int n_taps,
+    int factor,
+    size_t idx_start,
+    double *out
+) {
+    if (!src || !rev_taps || !out || n_out == 0 || n_taps <= 0 || factor <= 0) {
+        return;
+    }
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
+#if SDM_HAVE_X86_AVX2_TARGET
+    if (sdm_cpu_has_avx2_fma()) {
+        fir_decimate_f64_avx2(src, n_out, rev_taps, n_taps, factor, idx_start, out);
+        sdm_restore_fp_mode(fp_saved);
+        return;
+    }
+#endif
+    fir_decimate_f64_scalar(src, n_out, rev_taps, n_taps, factor, idx_start, out);
+    sdm_restore_fp_mode(fp_saved);
+}

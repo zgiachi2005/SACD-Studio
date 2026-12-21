@@ -65,7 +65,7 @@
 \pagestyle{fancy}
 \fancyhf{}
 \fancyhead[L]{\small\color{mutedtxt}\nouppercase{\leftmark}}
-\fancyhead[R]{\small\color{mutedtxt}SACD Studio v1.58 Reference Manual}
+\fancyhead[R]{\small\color{mutedtxt}SACD Studio v1.60 Reference Manual}
 \fancyfoot[C]{\small\color{mutedtxt}\thepage}
 \renewcommand{\headrulewidth}{0.4pt}
 
@@ -177,11 +177,11 @@
   \vfill
 
   \begin{tabular}{rl}
-    \textbf{Software Version:} & v1.58 \\
+    \textbf{Software Version:} & v1.60 \\
     \textbf{Repository:}       & \url{https://github.com/zgiachi2005/SACD-Studio} \\
     \textbf{Support:}          & \url{https://ko-fi.com/zgiachi} \\
     \textbf{License:}          & MIT License (see \code{THIRD\_PARTY\_LICENSES.md} for external tools) \\
-    \textbf{Document Date:}    & December 20, 2026 \\
+    \textbf{Document Date:}    & December 21, 2026 \\
   \end{tabular}
 
   \vspace{1.2cm}
@@ -238,15 +238,21 @@ SACD Studio is intended strictly for \textbf{legitimate Super Audio CD authoring
 
 \textbf{License:} SACD Studio source code is released under the \textbf{MIT License} (\code{LICENSE}). Third-party tools (\code{cladst} GPL-3.0, \code{WavPack} BSD-3-Clause, \code{FFmpeg}, etc.) are documented in \code{THIRD\_PARTY\_LICENSES.md}.
 
-\textbf{Support Development:} If SACD Studio helps your mastering or archival workflow, you can support ongoing development at \url{https://ko-fi.com/zgiachi}.
+\textbf{Support Development:} If SACD Studio helps your mastering or archival workflow, you can support ongoing development at \url{https://ko-fi.com/zgiachi} (also accessible via the subtle \textbf{Support on Ko-fi} link at the bottom of the app sidebar).
 
 % ===========================================================================
 % CHAPTER 2: INSTALLATION & SETUP
 % ===========================================================================
 \chapter{Installation, Dependencies \& Native Builds}
 
-\section{Option A: Portable Windows Executable}
-Pre-built portable \code{SACD.Studio.exe} binaries are published on GitHub Releases via GitHub Actions (triggered on release tags \code{v*} or manual \code{workflow\_dispatch}). Because the executable is not signed with a paid Authenticode certificate, Windows Defender SmartScreen may display \emph{``Windows protected your PC''} on first launch.
+\section{Option A: Pre-Built Multi-OS Releases (Windows, Linux \& macOS)}
+Pre-built release packages are published on GitHub Releases via GitHub Actions (\code{.github/workflows/build-exe.yml}, triggered on release tags \code{v*} or manual \code{workflow\_dispatch}) after automated \code{pytest} and headless GUI smoke-test verification:
+\begin{itemize}
+  \item \textbf{Windows:} Portable \code{SACD.Studio.exe} + \code{SACD.Studio.exe.sha256}
+  \item \textbf{Linux:} \code{.tar.gz} release archive + \code{.sha256}
+  \item \textbf{macOS:} \code{.tar.gz} release archive + \code{.sha256}
+\end{itemize}
+Because the Windows executable is not signed with a paid Authenticode certificate, Windows Defender SmartScreen may display \emph{``Windows protected your PC''} on first launch.
 
 \begin{enumerate}
   \item Download both \code{SACD.Studio.exe} and \code{SACD.Studio.exe.sha256} from the release page.
@@ -282,7 +288,7 @@ This compiles platform-specific shared libraries into the gitignored \code{bin/}
   \item \textbf{macOS:} \code{bin/libsdm5.dylib}
   \item \textbf{Windows:} \code{bin/sdm5.dll} and \code{bin/audio\_out.dll} (WASAPI Shared/Exclusive/DoP v1.1 + ASIO v2.x)
 \end{itemize}
-If \code{sdm5} is not compiled yet, SACD Studio automatically falls back to pure-Python NumPy modulation (significantly slower but functionally equivalent).
+If \code{sdm5} is not compiled yet, SACD Studio automatically falls back to pure-Python NumPy modulation and decimation (significantly slower but functionally equivalent).
 
 \subsection{Step 3: Fetch External CLI Tools (\code{cladst}, \code{wavpack}, \code{FFmpeg})}
 \begin{lstlisting}[language=bashcmd]
@@ -297,9 +303,10 @@ python scripts/fetch_tools.py
 
 \subsection{Step 4: Diagnostics, Launch \& Testing}
 \begin{lstlisting}[language=bashcmd]
-python main.py check-tools   # Verify native libraries and external binaries
-python main.py               # Launch Desktop GUI
-pytest -v                    # Run automated test suites
+python main.py check-tools                    # Verify native libs & external binaries
+python main.py                                # Launch Desktop GUI
+pytest -v                                     # Run automated test suites
+xvfb-run -a python scripts/gui_smoke_test.py  # Headless GUI 7-view smoke test (Linux)
 \end{lstlisting}
 
 \section{Portable Settings \& Repository Layout}
@@ -314,12 +321,13 @@ When the application root directory is writable, SACD Studio stores preferences 
 \midrule
 \code{main.py} / \code{gui.py} & CLI entry point \& desktop GUI compatibility launcher \\
 \code{sacd\_studio/core/} & \code{sacd\_builder}, \code{sacd\_extractor}, \code{sacd\_reauthor}, \code{sacd\_editor}, \code{dsd\_reader}, \\
-                          & \code{dst\_encoder}, \code{cd\_exporter}, \code{iso\_diff}, \code{artwork}, \code{disk\_check}, \code{progress}, \code{cue\_utils} \\
-\code{sacd\_studio/dsp/}  & \code{sdm5.c} (C AVX2/FMA FIR, CRFB SDM, packer, EDC), \code{sdm\_native}, \\
-                          & \code{mastering}, \code{dsd\_to\_cd}, \code{analyzer}, \code{loudness} (EBU R128 + L/R TT-DR14) \\
+                          & \code{dst\_encoder}, \code{cd\_exporter}, \code{iso\_diff}, \code{iso\_library}, \code{artwork}, \code{disk\_check}, \code{progress} \\
+\code{sacd\_studio/dsp/}  & \code{sdm5.c} (AVX2/FMA FIR, CRFB SDM, packer, EDC, CD decimator), \code{sdm\_native}, \\
+                          & \code{mastering}, \code{dsd\_to\_cd}, \code{preflight}, \code{comparison\_report}, \code{analyzer}, \code{loudness} \\
 \code{sacd\_studio/services/} & \code{audio\_out.c}, \code{audio\_player}, \code{disc\_burner}, \code{metadata\_lookup}, \code{tools\_manager}, \code{watch\_folder} \\
-\code{sacd\_studio/ui/}   & Theme, main window, tabs (\code{create}, \code{extract}, \code{inspect}, \code{batch}, \code{transcode}), dialogs, widgets \\
-\code{docs/SACD\_Studio\_Manual.tex} & This complete LaTeX user \& internals reference manual \\
+\code{sacd\_studio/ui/}   & Theme, main window, tabs (\code{create}, \code{extract}, \code{inspect}, \code{batch}, \code{transcode}, \code{burn}, \code{library}) \\
+\code{scripts/}          & \code{build\_native.py}, \code{fetch\_tools.py}, \code{gui\_smoke\_test.py} \\
+\code{docs/SACD\_Studio\_Manual.tex} & This complete Overleaf-ready LaTeX user \& internals reference manual \\
 \code{tests/}            & \code{test\_v120.py}, \code{test\_v130.py}, \code{test\_v140.py}, \code{test\_v145.py} \\
 \bottomrule
 \end{tabular}
@@ -331,7 +339,7 @@ When the application root directory is writable, SACD Studio stores preferences 
 % ===========================================================================
 \chapter{Desktop GUI Workflows}
 
-SACD Studio features a dark-studio interface organized around a left navigation sidebar, a \textbf{Basic / Expert Mode} toggle, a persistent bottom \textbf{Audition Bar}, and dedicated modal dialogs for advanced settings and optical burning.
+SACD Studio features a dark-studio interface organized around a left navigation sidebar (with a subtle \textbf{Support on Ko-fi} link quietly tucked below \textbf{Tools \& Settings\ldots}), a \textbf{Basic / Expert Mode} toggle, a persistent bottom \textbf{Audition Bar}, and dedicated modal dialogs for advanced settings.
 
 \section{Create SACD ISO}
 The authoring workspace builds single-area Stereo 2.0 (\code{TWOCHTOC}), single-area Multichannel 4.0/5.0/5.1 (\code{MULCHTOC}), or dual-area hybrid ISOs.
@@ -339,6 +347,7 @@ The authoring workspace builds single-area Stereo 2.0 (\code{TWOCHTOC}), single-
 \begin{enumerate}
   \item \textbf{Add Tracks:} Drag and drop or click to add \code{.dsf}, \code{.dff}, \code{.wv}, \code{.flac}, \code{.wav}, \code{.aiff}, \code{.m4a}, \code{.cue}, or existing SACD \code{.iso} files (lossless ISO-to-ISO compilation). Stereo and multichannel tracks are routed automatically into Area~1 and Area~2.
   \item \textbf{Edit Disc \& Track Metadata:} Set Album Title, Album Artist, Catalog, Genre (Scarlet Book Table~1), Release Year, Publisher, Copyright, Cover Art, and per-track Title, Performer, \textbf{ISRC}, Songwriter, and Arranger. You can also query \textbf{MusicBrainz} via the Lookup dialog.
+  \item \textbf{Pre-Flight Check (\code{Pre-Flight}):} Before committing to a long build, run the built-in Loudness / True-Peak / Clipping Pre-Flight checker (\code{preflight.py}) across all queued PCM tracks. It flags 4$\times$ inter-sample True Peaks above \code{0.0 dBTP}, hard-clipped samples, elevated DC offset, hot masters (\code{> -1.0 dBFS}), TT-DR14, EBU R128 LUFS, and mixed sample rates or channel counts.
   \item \textbf{Output \& Authoring Panel:} Select the output \code{.iso} path and review the clickable \textbf{Active Authoring \& DSP Chain Summary Pill}. Click \textbf{Authoring \& DSP Settings\ldots} (enabled in Expert Mode; disabled cleanly in Basic Mode with safe defaults) to configure three staged tabs with \textbf{Reset to Defaults}, \textbf{Cancel}, and \textbf{Apply}:
   \begin{itemize}
     \item \emph{Sigma-Delta \& Resampling:} Modulator order (\code{5th CRFB}, \code{5th Gentle}, \code{7th CRFB}, \code{8th CLANS}, or custom JSON), Dither (\code{TPDF}, \code{RPDF}, \code{Shaped TPDF}, \code{None}), SoXR/FIR Preset (\code{Fast}, \code{Balanced}, \code{Archival}), Pre-SDM Limiter/Soft-Clipper, HDCD Auto-Decode, and IEC 60908 De-Emphasis.
@@ -347,7 +356,7 @@ The authoring workspace builds single-area Stereo 2.0 (\code{TWOCHTOC}), single-
   \end{itemize}
   \item \textbf{Auto-Verify \& Disk-Space Pre-Check:} Enable \textbf{Auto-verify integrity after build} (and optionally \textbf{Save \_info.txt + DR report alongside ISO}) for an unattended single-pass check. Before writing begins, SACD Studio runs \code{shutil.disk\_usage} on both the output drive and temp directory and warns if space is insufficient.
   \item \textbf{Cover Art Optimization:} When cover art is provided, an optimized \code{Cover.jpg} ($\le 1400\text{ px}$, progressive JPEG, $q=92$) is automatically saved beside the ISO.
-  \item \textbf{Live Speed \& ETA:} The progress bar reports percentage, realtime multiplier (e.g.\ \code{14.2x}), and smoothed \code{ETA mm:ss}. After completion, you can jump straight into \textbf{Burn ISO\ldots} to write an SACD-R disc.
+  \item \textbf{Live Speed \& ETA:} The progress bar reports percentage, realtime multiplier (e.g.\ \code{14.2x}), and smoothed \code{ETA mm:ss}. After completion, click \textbf{Burn ISO\ldots} to jump straight into the integrated \textbf{Burn Disc} tab.
 \end{enumerate}
 
 \section{Extract SACD ISO}
@@ -357,7 +366,7 @@ Open any unencrypted Scarlet Book \code{.iso} image to browse its Stereo and Mul
   \item \textbf{Output Formats:} \code{DSF}, \code{DFF}, \code{WavPack DSD (.wv)}, \code{FLAC}, \code{WAV (24-bit)}, \code{WAV (32-bit float)}, \code{DXD (352.8 kHz/24)}, \code{ALAC (.m4a)}, \code{AIFF}, and \textbf{Red Book Audio CD (16-bit / 44.1\kHz{} + CUE)}.
   \item \textbf{Extraction DSP Dialog:} Configure PCM sample rate, SACD-to-PCM gain (\code{+0}, \code{+3}, or \code{+6 dB}), ultrasonic low-pass filter (\code{24}, \code{30}, or \code{40 kHz}), true-peak Clip Guard / Soft-Clipper (\code{-0.1 dBFS}), Target LUFS (\code{Album} / \code{Track}), IEC 60908 de-emphasis, ITU-R BS.775 2.0 downmix, 4\,Hz DC block, 180$^\circ$ phase invert, channel remap, filename templates, ReplayGain~2.0 + \code{DYNAMIC\_RANGE} tags, external/embedded CUE sheets, and single-file gapless album extraction.
   \item \textbf{Embedded Cover Art:} Cover art embedded into DSF (ID3v2 \code{APIC}), FLAC, and ALAC is automatically auto-oriented, RGBA$\rightarrow$RGB flattened, and resized to $\le 1400\text{ px}$ progressive JPEG.
-  \item \textbf{Quick Audio CD Handoff:} After exporting in \code{cd\_redbook} format, click \textbf{Send to Burn Disc} to open the Burn Disc dialog preloaded with the generated \code{.cue} sheet.
+  \item \textbf{Quick Audio CD Handoff:} After exporting in \code{cd\_redbook} format, click \textbf{Send to Burn Disc} to jump to the integrated Burn Disc tab preloaded with the generated \code{.cue} sheet.
 \end{itemize}
 
 \section{Inspect, Verify, Edit Metadata, Shrink \& ISO Diff}
@@ -367,35 +376,45 @@ This archival workspace provides full Scarlet Book inspection and non-destructiv
   \item \textbf{Streaming Shrink / Re-Author:} Compress Plain DSD ISOs losslessly with DST ($\sim$50\% smaller) or strip either the Stereo or Multichannel layer while preserving metadata, using bounded-RAM chunked streaming (\code{8} quanta $\approx 13.65\text{ s}$ per chunk) with live percentage, speed, and ETA plus optional \textbf{Auto-Verify} and report export.
   \item \textbf{Single-Pass 2,064\,B $\rightarrow$ 2,048\,B Stripper:} Removes raw 12-byte DVD headers and 4-byte trailing EDC fields in a single native C pass while optionally verifying every sector's CRC-32 EDC checksum.
   \item \textbf{In-Place Metadata \& Artwork Editor:} Edit disc/track Scarlet Book text (\code{ISRC}, Songwriter, Arranger, Publisher, Copyright) directly inside the ISO. Includes a \textbf{56$\times$56 cover art preview thumbnail}, image dimensions/size readout, one-click \textbf{Optimize} ($\le 1400\text{ px}$), and drag-and-drop support (Windows \code{windnd}).
-  \item \textbf{ISO-to-ISO Diff / Bit-Exact Verification (\code{Compare\ldots}):} Opens \code{IsoDiffDialog} to compare any two SACD ISOs (for instance, original Plain DSD vs.\ DST-shrunk ISO, or pre- vs.\ post-metadata-edit) across sector layout, disc metadata, and per-track canonical MSB-first DSD \textbf{SHA-256} hashes, displaying a clear verdict badge (\emph{BIT-EXACT MATCH (100\% LOSSLESS)} or mismatch details) and exporting a text diff report.
+  \item \textbf{ISO-to-ISO Diff / Bit-Exact Verification (\code{Compare\ldots}):} Opens \code{IsoDiffDialog} (with drag-and-drop support) to compare any two SACD ISOs (for instance, original Plain DSD vs.\ DST-shrunk ISO, or pre- vs.\ post-metadata-edit) across sector layout, disc metadata, and per-track canonical MSB-first DSD \textbf{SHA-256} hashes, displaying a clear verdict badge (\emph{BIT-EXACT MATCH (100\% LOSSLESS)} or mismatch details) and exporting a text diff report.
 \end{itemize}
 
 \section{Batch Queue, Checkpoints, DR Meter \& Watch Folder}
 \begin{itemize}
   \item \textbf{Job Types:} Queue \code{+ Album} (author), \code{+ Multi-Album} (scan parent directory), \code{+ Extract ISOs}, \code{+ Shrink ISOs}, \code{+ 2064$\rightarrow$2048}, \code{+ DSD128+} (transcode), and \code{+ DR Meter}.
+  \item \textbf{Queue Reordering:} Move queued jobs up or down at any time using the \textbf{$\uparrow$ / $\downarrow$} toolbar buttons before launching unattended execution.
   \item \textbf{Atomic Checkpointing \& Resume:} \textbf{Save Queue\ldots} writes an atomic \code{.sacdbatch} JSON checkpoint (preserving completed status; \code{Running...} resets to \code{Pending}). \textbf{Load Queue\ldots} accepts both versioned checkpoints and legacy JSON lists and automatically skips completed jobs when resumed.
   \item \textbf{Batch TT-DR14 Meter:} Analyzes queued album folders, multi-album parent folders, or SACD ISOs and exports a detailed \code{.txt} report containing overall album DR, per-track DR, \textbf{per-channel L/R DR}, and \textbf{Left/Right peak dBFS}.
   \item \textbf{Watch Folder:} Automatically monitors a drop folder and enqueues newly completed album folders or ISOs for unattended execution.
 \end{itemize}
 
 \section{Expert Workspace: DSD Transcoder}
-Accessible from the Expert Workspace tab (\code{$\rightleftarrows$ DSD Transcoder}), this dedicated queue converts DSD128/256/512 and hi-res PCM (including HDCD and Pre-Emphasis sources) into SACD-compliant \textbf{DSD64} (\code{.dsf} or \code{.wv}) or \textbf{Red Book Audio CD (16-bit / 44.1\kHz{} + CUE)}. Includes album-wide gain headroom (e.g.\ \code{-6 dB (SACD Ref)}), disk-space pre-checks before CD export, and a one-click \textbf{Send to Burn Disc} button.
+Accessible from the Expert Workspace tab (\code{$\rightleftarrows$ DSD Transcoder}), this dedicated queue converts DSD128/256/512 and hi-res PCM (including HDCD and Pre-Emphasis sources) into SACD-compliant \textbf{DSD64} (\code{.dsf} or \code{.wv}) or \textbf{Red Book Audio CD (16-bit / 44.1\kHz{} + CUE)}. Includes album-wide gain headroom (e.g.\ \code{-6 dB (SACD Ref)}), \textbf{$\uparrow$ / $\downarrow$} queue reordering, disk-space pre-checks before CD export, and a one-click \textbf{Send to Burn Disc} button.
 
-\section{Direct Disc Burning (\code{Burn Disc\ldots})}
-Available from the sidebar (\code{Burn Disc\ldots}) as well as after ISO builds and CD exports, the burner supports two Disc-At-Once (DAO) workflows with \textbf{zero bundled binaries}:
+\section{Integrated Direct Disc Burning (\code{Burn Disc})}
+Built directly into the main sidebar (\textbf{Burn Disc}) with an inline live progress bar and native drag-and-drop support, the burner supports two Disc-At-Once (DAO) workflows with \textbf{zero bundled binaries}:
 \begin{itemize}
   \item \textbf{SACD-R Image (\code{.iso}):} Validates capacity against single-layer DVD-R/DVD+R (\code{4.7 GB / 4.38 GiB}) and dual-layer DVD+R DL (\code{8.5 GB / 7.96 GiB}).
-  \item \textbf{Red Book Audio CD (\code{.cue} / WAV folder):} Validates length against nominal 74:00 (\code{333,000} sectors) and maximum 80:00 (\code{360,000} sectors) CD-R limits.
-  \item \textbf{Controls:} Write speed (\code{Auto}, \code{2x}, \code{4x}, \code{8x}), \textbf{Finalize Disc (DAO)} (required for standalone SACD/CD players), optional post-burn verification, and auto-eject.
-  \item \textbf{Native Backends:} Windows \textbf{IMAPI2 COM} via PowerShell (\code{MsftDiscMaster2} / \code{MsftDiscFormat2Data} / \code{MsftDiscFormat2TrackAtOnce}); Linux \code{growisofs} (DVD) and \code{cdrdao}/\code{wodim} (Audio CD); macOS \code{hdiutil}/\code{drutil}.
+  \item \textbf{Red Book Audio CD (\code{.cue} / WAV folder / SACD \code{.iso}):} Accepts standard \code{.cue} sheets, WAV folders, \textbf{or an SACD \code{.iso} image directly}. When an \code{.iso} is selected in Audio CD mode, SACD Studio automatically runs \code{export\_sacd\_iso\_to\_redbook\_cd} into a temporary directory using the inline \textbf{Gain}, \textbf{Dither}, and \textbf{Clip Guard} controls (progress \code{0\%$\rightarrow$45\%} convert, \code{45\%$\rightarrow$100\%} burn), validating both free disk space and 74:00 (\code{333,000} sectors) / 80:00 (\code{360,000} sectors) CD-R limits.
+  \item \textbf{Controls:} Write speed (\code{Auto}, \code{2x}, \code{4x}, \code{8x}), \textbf{Finalize Disc (DAO)} (required for standalone SACD/CD players), optional SHA-256 readback verification, and auto-eject.
+  \item \textbf{Native Backends:} Windows \textbf{IMAPI2 COM} via PowerShell temp script with live UTF-8 stream progress callbacks (\code{MsftDiscMaster2} / \code{MsftDiscFormat2Data} / \code{MsftDiscFormat2TrackAtOnce}); Linux \code{growisofs} (DVD) and \code{cdrdao}/\code{wodim} (Audio CD); macOS \code{hdiutil}/\code{drutil}.
 \end{itemize}
 
-\section{Audition Player \& Ultrasonic Spectrum Analyzer}
+\section{ISO Library / Collection Manager}
+The \textbf{ISO Library} sidebar tab (\code{iso\_library.py} / \code{library\_tab.py}) organizes entire SACD collections across multiple folders (with drag-and-drop directory support):
+\begin{itemize}
+  \item \textbf{Fast Persistent Indexing:} Recursively scans \code{.iso} files and caches metadata by \code{mtime} and file size in \code{iso\_library\_cache.json}, automatically loading adjacent \code{Cover.jpg}, \code{\_DR.txt}, \code{.sha256}, and \code{\_info.txt} sidecars without re-parsing unchanged ISOs.
+  \item \textbf{Search, Filters \& Cover Preview:} Filter instantly by free text (title, artist, genre, catalog, year), area (\code{All} / \code{Stereo} / \code{Multichannel} / \code{Dual}), and codec (\code{All} / \code{DST} / \code{Plain DSD}) alongside a 72$\times$72 cover art preview.
+  \item \textbf{One-Click Actions:} Launch any selected ISO directly into \textbf{Extract}, \textbf{Inspect}, \textbf{Compare\ldots}, or \textbf{Burn Disc}.
+\end{itemize}
+
+\section{Audition Player, Spectrum Analyzer \& Comparison Report}
 A thread-safe \textbf{global single-instance player} prevents overlapping audio streams across tabs, tracks, or rapid restarts.
 \begin{itemize}
   \item \textbf{Output Modes (Windows \code{audio\_out.c}):} WASAPI Shared, WASAPI Exclusive (bit-exact PCM 24-in-32 / 24-packed), \textbf{WASAPI DoP v1.1} (bit-exact DSD over PCM with unity volume lock), and native 64-bit \textbf{ASIO v2.x}.
   \item \textbf{A/B Auditioning (Expert):} Compare processed mastering output directly against the raw source.
   \item \textbf{Spectrum \& Waveform Dialog:} Visualizes high-resolution ultrasonic DSD noise shaping, PCM/DSD waveforms, and optional SDM curve overlays for comparing modulator profiles.
+  \item \textbf{Before vs.\ After Comparison Report (\code{comparison\_report.py}):} Generates a 1600$\times$980 dark-studio PNG comparing any two audio files (e.g.\ source FLAC vs.\ authored DSD64) with overlaid Welch Hann PSD spectrum, stacked waveforms with clip markers, and a metrics table (Sample Rate, Channels, TT-DR14, L/R DR, Integrated LUFS, True Peak, L/R Peak, Crest Factor, and clip bins).
 \end{itemize}
 
 % ===========================================================================
@@ -421,7 +440,10 @@ Every core capability in SACD Studio can be scripted via \code{main.py}.
 \code{main.py clean2048 raw.iso -o clean.iso} & Strip 2,064\,B raw sectors to 2,048\,B (with EDC check) \\
 \code{main.py transcode in -o out} & Transcode DSD128+/PCM to DSD64 (\code{.dsf} / \code{.wv}) \\
 \code{main.py cd-export in -o dir} & Export ISO/DSD/PCM directly to Red Book CD 16b/44.1k + CUE \\
+\code{main.py burn-drives} & Enumerate optical drives and inserted media / free capacity \\
 \code{main.py analyze file} & Render spectrum/waveform PNG (with optional \code{--overlay-sdm}) \\
+\code{main.py compare-report a b -o p.png} & Render Before vs.\ After spectrum, waveform \& DR/LUFS PNG \\
+\code{main.py preflight [inputs...]} & Run True-Peak, clipping, DC offset, DR \& LUFS pre-flight check \\
 \code{main.py lookup} & Search MusicBrainz release metadata \\
 \code{main.py watch dir} & Watch folder automation (\code{--once --dry-run} supported) \\
 \code{main.py check-tools} & Print diagnostics for native libraries and external CLI binaries \\
@@ -459,6 +481,16 @@ python main.py extract album.iso -o ./dxd_out --format dxd \
 \begin{lstlisting}[language=bashcmd]
 python main.py cd-export album.iso -o ./audio_cd \
   --gain 6 --dither tpdf_shaped --clip-guard auto_safe
+\end{lstlisting}
+
+\textbf{Pre-flight True-Peak / DC / clipping check before authoring:}
+\begin{lstlisting}[language=bashcmd]
+python main.py preflight track01.flac track02.flac
+\end{lstlisting}
+
+\textbf{Generate a Before vs.\ After spectral and mastering quality PNG report:}
+\begin{lstlisting}[language=bashcmd]
+python main.py compare-report source.flac authored.dsf -o compare.png --max-sec 20
 \end{lstlisting}
 
 \textbf{Verify integrity, canonical DSD fingerprints, loudness, and write report:}
@@ -812,6 +844,8 @@ Stage 3 & $88.2 \rightarrow 44.1\kHz$ ($\div 2$) & 513-tap Kaiser ($\beta=12$, $
 \caption{Multi-stage \code{float64} linear-phase DSD-to-CD decimation architecture.}
 \end{table}
 
+\textbf{Native C Acceleration (\code{sdm5.c}):} When \code{libsdm5} is compiled, Stage~1 runs in \code{dsd\_stage1\_lut\_decimate8} (with an unrolled 16-byte fast path) and all subsequent FIR decimation stages run in \code{fir\_decimate\_f64} with runtime AVX2/FMA dispatch (4-way \code{\_mm256\_fmadd\_pd} dot products, FTZ/DAZ enabled, and scalar fallback), yielding bit-equivalent \code{float64} parity ($<10^{-13}$ max error) with pure NumPy fallback if the library is absent.
+
 \textbf{Exact ITU-R BS.775 Downmix Matrices:}
 \begin{itemize}
   \item \textbf{5.1 (6ch) / 5.0 (5ch):} $L_o = 0.5\,L + \frac{1}{2\sqrt{2}}\,C + \frac{1}{2\sqrt{2}}\,L_s$, \quad $R_o = 0.5\,R + \frac{1}{2\sqrt{2}}\,C + \frac{1}{2\sqrt{2}}\,R_s$ (with $\frac{1}{2\sqrt{2}} \approx 0.35355339$).
@@ -915,7 +949,7 @@ Standalone SACD player rejects burned DVD & Confirm the ISO fits within 4.7\,GB 
 \begin{center}
   {\color{slateborder}\rule{0.6\textwidth}{0.6pt}}\\[6pt]
   \small\color{mutedtxt}
-  SACD Studio v1.58 Reference Manual --- Built from repository source code.\\
+  SACD Studio v1.60 Reference Manual --- Built from repository source code.\\
   \url{https://github.com/zgiachi2005/SACD-Studio} \quad$\bullet$\quad \url{https://ko-fi.com/zgiachi}
 \end{center}
 

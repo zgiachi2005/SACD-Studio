@@ -5,6 +5,7 @@ from sacd_studio.ui.dialogs.authoring_settings import AuthoringSettingsDialog
 from sacd_studio.ui.dialogs.batch_options import BatchOptionsDialog
 from sacd_studio.ui.dialogs.burn_dialog import BurnDiscDialog
 from sacd_studio.ui.dialogs.extract_dsp import ExtractDspDialog
+from sacd_studio.ui.dialogs.iso_diff_dialog import IsoDiffDialog
 from sacd_studio.ui.dialogs.iso_metadata import EditIsoMetadataDialog
 from sacd_studio.ui.dialogs.iso_picker import PickIsoTracksDialog
 from sacd_studio.ui.dialogs.lookup import OnlineLookupDialog
@@ -20,6 +21,7 @@ __all__ = [
     "BatchOptionsDialog",
     "BurnDiscDialog",
     "ExtractDspDialog",
+    "IsoDiffDialog",
     "TranscodeDspDialog",
     "attach_tooltip",
     "EditTrackDialog",

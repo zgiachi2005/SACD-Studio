@@ -32,6 +32,7 @@ from sacd_studio.ui.dialogs import (
     PickIsoTracksDialog,
     SpectrumAnalyzerDialog,
     ToolsSettingsDialog,
+    attach_tooltip,
 )
 from sacd_studio.ui.tabs import (
     BatchTabMixin,
@@ -39,6 +40,7 @@ from sacd_studio.ui.tabs import (
     CreateTabMixin,
     ExtractTabMixin,
     InspectTabMixin,
+    LibraryTabMixin,
     TranscodeTabMixin,
 )
 from sacd_studio.ui.theme import *  # noqa: F403
@@ -53,6 +55,7 @@ class SacdBuilderApp(
     BatchTabMixin,
     TranscodeTabMixin,
     BurnTabMixin,
+    LibraryTabMixin,
     AuditionBarMixin,
     ctk.CTk,
 ):
@@ -305,6 +308,16 @@ class SacdBuilderApp(
         self.var_burn_capacity = tk.StringVar(value="Select a source file or folder to verify disc capacity.")
         self.var_burn_pct = tk.StringVar(value="0%")
         self.var_burn_status = tk.StringVar(value="Ready.")
+        self.var_burn_cd_gain = tk.StringVar(value="+6 dB (SACD Ref)")
+        self.var_burn_cd_dither = tk.StringVar(value="TPDF")
+        self.var_burn_cd_clip_guard = tk.StringVar(value="Auto-Safe Gain (-0.1 dBTP)")
+
+        # ISO Library / Collection Manager state
+        self.var_lib_query = tk.StringVar(value="")
+        self.var_lib_area = tk.StringVar(value="All")
+        self.var_lib_codec = tk.StringVar(value="All")
+        self.var_lib_selected = tk.StringVar(value="Click '+ Add Folder...' to index your SACD ISO collection.")
+        self.var_lib_status = tk.StringVar(value="Ready.")
 
         # Quick Audition Player state
         self.audition_player = QuickAuditionPlayer()
@@ -410,6 +423,34 @@ class SacdBuilderApp(
             self._load_batch_queue_from(paths[0])
             return
 
+        # If currently on ISO Library tab, add dropped folders (or parent folder of dropped ISO)
+        if self.current_view == "library":
+            added_dir = False
+            for p in paths:
+                if os.path.isdir(p):
+                    self._lib_add_folder_path(p)
+                    added_dir = True
+                elif os.path.isfile(p) and p.lower().endswith(".iso"):
+                    self._lib_add_folder_path(os.path.dirname(p))
+                    added_dir = True
+            if added_dir:
+                return
+
+        # If currently on Burn Disc tab, load dropped .iso / .cue / .wav / folder directly
+        if self.current_view == "burn" and not getattr(self, "burning_disc", False):
+            p0 = paths[0]
+            if os.path.isfile(p0) and p0.lower().endswith((".iso", ".cue", ".wav")):
+                self.var_burn_source.set(p0)
+                if p0.lower().endswith((".cue", ".wav")):
+                    self.var_burn_mode.set("Red Book Audio CD (.cue / WAV)")
+                self._on_burn_mode_change()
+                return
+            if os.path.isdir(p0):
+                self.var_burn_mode.set("Red Book Audio CD (.cue / WAV)")
+                self.var_burn_source.set(p0)
+                self._on_burn_mode_change()
+                return
+
         # If currently on Batch Queue tab, enqueue dropped folders/ISOs directly
         if self.current_view == "batch":
             added = 0
@@ -470,7 +511,7 @@ class SacdBuilderApp(
         sidebar = ctk.CTkFrame(self, width=222, fg_color=BG_SIDEBAR, corner_radius=0, border_width=0)
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
-        sidebar.rowconfigure(9, weight=1)
+        sidebar.rowconfigure(10, weight=1)
 
         div = ctk.CTkFrame(sidebar, width=1, fg_color=BORDER, corner_radius=0)
         div.place(relx=1.0, rely=0, relheight=1.0, anchor="ne")
@@ -551,9 +592,17 @@ class SacdBuilderApp(
         )
         self.nav_burn.grid(row=8, column=0, sticky="ew", padx=12, pady=(8, 3))
 
+        self.nav_library = ctk.CTkButton(
+            sidebar, text="  ▤   ISO Library", anchor="w", height=38, corner_radius=8,
+            fg_color="transparent", hover_color=BTN_SEC, text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            command=lambda: self._show_view("library"),
+        )
+        self.nav_library.grid(row=9, column=0, sticky="ew", padx=12, pady=3)
+
         # Bottom Project & Settings section
         proj_box = ctk.CTkFrame(sidebar, fg_color="transparent")
-        proj_box.grid(row=10, column=0, sticky="ew", padx=12, pady=(0, 18))
+        proj_box.grid(row=11, column=0, sticky="ew", padx=12, pady=(0, 18))
         self.lbl_proj_hdr = ctk.CTkLabel(
             proj_box, text="PROJECT & TOOLS", font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"), text_color=TEXT_DIM
         )
@@ -575,6 +624,23 @@ class SacdBuilderApp(
             fg_color="transparent", hover_color=BTN_SEC, text_color=BADGE_FG,
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"), command=self._open_tools_settings,
         ).pack(fill="x", pady=(6, 0))
+        self.btn_kofi = ctk.CTkButton(
+            proj_box,
+            text="  ☕  Support on Ko-fi",
+            anchor="w",
+            height=26,
+            corner_radius=8,
+            fg_color="transparent",
+            hover_color=BTN_SEC,
+            text_color=TEXT_DIM,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            command=lambda: webbrowser.open("https://ko-fi.com/zgiachi"),
+        )
+        self.btn_kofi.pack(fill="x", pady=(4, 0))
+        attach_tooltip(
+            self.btn_kofi,
+            "Support SACD Studio development on Ko-fi (opens ko-fi.com/zgiachi in your browser).",
+        )
 
         # --- Content Container ---
         self._audition_ui_refs: List[dict] = []
@@ -589,6 +655,7 @@ class SacdBuilderApp(
         self.view_batch = self._build_batch_view(self.content)
         self.view_transcode = self._build_transcode_view(self.content)
         self.view_burn = self._build_burn_view(self.content)
+        self.view_library = self._build_library_view(self.content)
 
     def _on_ui_mode_change(self, val: str):
         mode = "expert" if val.lower().startswith("expert") else "basic"
@@ -711,6 +778,8 @@ class SacdBuilderApp(
             self.batch_cancel.set()
             self.transcode_cancel.set()
             self.burn_cancel.set()
+            if hasattr(self, "_lib_cancel"):
+                self._lib_cancel.set()
             if self.watch_service is not None:
                 self.watch_service.stop()
             self.audition_player.cleanup()
@@ -762,6 +831,7 @@ class SacdBuilderApp(
             "batch": (self.view_batch, self.nav_batch),
             "transcode": (self.view_transcode, self.nav_transcode),
             "burn": (self.view_burn, self.nav_burn),
+            "library": (self.view_library, self.nav_library),
         }
         for key, (view, btn) in views.items():
             if key == name:

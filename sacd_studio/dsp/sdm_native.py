@@ -178,6 +178,26 @@ def load_sdm_details() -> Tuple[Optional[ctypes.CDLL], bool, bool, bool]:
                     ctypes.c_size_t,
                     ctypes.c_int,
                 ]
+            if hasattr(dll, "dsd_stage1_lut_decimate8"):
+                dll.dsd_stage1_lut_decimate8.restype = None
+                dll.dsd_stage1_lut_decimate8.argtypes = [
+                    ctypes.POINTER(ctypes.c_uint8),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
+            if hasattr(dll, "fir_decimate_f64"):
+                dll.fir_decimate_f64.restype = None
+                dll.fir_decimate_f64.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double),
+                ]
 
             _SDM_DLL = dll
             _SDM_HAS_EX = has_ex
