@@ -10,6 +10,7 @@ import customtkinter as ctk
 
 from sacd_studio.core.cd_exporter import CdExportCancelledError, export_sacd_iso_to_redbook_cd
 from sacd_studio.core.disk_check import check_disk_space, estimate_cd_export_bytes
+from sacd_studio.core.progress import ProgressTracker
 from sacd_studio.core.sacd_extractor import inspect_sacd_iso
 from sacd_studio.services.disc_burner import (
     BURN_SPEED_OPTIONS,
@@ -575,6 +576,21 @@ class BurnTabMixin:
                 if is_iso_cd:
                     log_cb(f"Auto-converting SACD ISO -> Red Book Audio CD (16-bit / 44.1 kHz, {cd_gain:+.0f} dB, dither={cd_dither})...")
                     with tempfile.TemporaryDirectory(prefix="sacd_burncd_") as tmp_cd:
+                        conv_dur = 0.0
+                        try:
+                            d_info = inspect_sacd_iso(src)
+                            if d_info.areas:
+                                st_a = next((a for a in d_info.areas if not a.is_multichannel), d_info.areas[0])
+                                conv_dur = sum(max(0.0, float(getattr(t, "duration_sec", 0.0) or 0.0)) for t in st_a.tracks)
+                        except Exception:
+                            conv_dur = 0.0
+                        conv_tracker = ProgressTracker(audio_duration_sec=conv_dur)
+
+                        def _on_conv_prog(s, tot, m):
+                            fr, lbl = conv_tracker.update(s, tot, m)
+                            clean = lbl.split(" — ", 1)[1] if " — " in lbl and lbl.split(" — ", 1)[0].endswith("%") else lbl
+                            progress_cb(0.45 * fr, f"[Convert] {clean}")
+
                         exp = export_sacd_iso_to_redbook_cd(
                             iso_path=src,
                             output_dir=tmp_cd,
@@ -582,7 +598,7 @@ class BurnTabMixin:
                             dither_mode=cd_dither,
                             clip_guard=cd_cg,
                             generate_cue=True,
-                            progress_cb=lambda s, tot, m: progress_cb(0.45 * (float(s) / max(1.0, float(tot))), f"[Convert] {m}"),
+                            progress_cb=_on_conv_prog,
                             cancel_event=self.burn_cancel,
                         )
                         cue_p = str(exp.get("cue_path") or tmp_cd)

@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 
 #ifdef _WIN32
 #define EXPORT __declspec(dllexport)
@@ -1071,3 +1072,46 @@ EXPORT void fir_decimate_f64(
     fir_decimate_f64_scalar(src, n_out, rev_taps, n_taps, factor, idx_start, out);
     sdm_restore_fp_mode(fp_saved);
 }
+
+/*
+ * Native C 2nd-order error-feedback noise-shaped TPDF quantizer for 16-bit Red Book CD.
+ * Matches Python RedBookDitherer(mode="tpdf_shaped") exactly (round-half-to-even via rint).
+ */
+EXPORT void redbook_dither_shaped_i16(
+    const double *SDM_RESTRICT scaled,
+    const double *SDM_RESTRICT dither,
+    size_t n,
+    double *state_e1,
+    double *state_e2,
+    int16_t *SDM_RESTRICT out
+) {
+    if (!scaled || !dither || !out || n == 0) {
+        return;
+    }
+    sdm_fp_state_t fp_saved = sdm_enable_ftz_daz();
+    double e1 = state_e1 ? *state_e1 : 0.0;
+    double e2 = state_e2 ? *state_e2 : 0.0;
+    const double c1 = -1.5;
+    const double c2 = 0.625;
+    for (size_t i = 0; i < n; ++i) {
+        double x = scaled[i] + c1 * e1 + c2 * e2;
+        double y = rint(x + dither[i]);
+        if (y > 32767.0) {
+            y = 32767.0;
+        } else if (y < -32768.0) {
+            y = -32768.0;
+        }
+        double err = y - x;
+        e2 = e1;
+        e1 = err;
+        out[i] = (int16_t)y;
+    }
+    if (state_e1) {
+        *state_e1 = e1;
+    }
+    if (state_e2) {
+        *state_e2 = e2;
+    }
+    sdm_restore_fp_mode(fp_saved);
+}
+

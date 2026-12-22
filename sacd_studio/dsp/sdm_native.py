@@ -198,6 +198,16 @@ def load_sdm_details() -> Tuple[Optional[ctypes.CDLL], bool, bool, bool]:
                     ctypes.c_size_t,
                     ctypes.POINTER(ctypes.c_double),
                 ]
+            if hasattr(dll, "redbook_dither_shaped_i16"):
+                dll.redbook_dither_shaped_i16.restype = None
+                dll.redbook_dither_shaped_i16.argtypes = [
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_double),
+                    ctypes.POINTER(ctypes.c_int16),
+                ]
 
             _SDM_DLL = dll
             _SDM_HAS_EX = has_ex

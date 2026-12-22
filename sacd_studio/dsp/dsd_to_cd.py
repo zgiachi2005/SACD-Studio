@@ -110,11 +110,14 @@ class StreamingFirDecimator:
     def __init__(self, taps: np.ndarray, factor: int, channels: int = 2):
         self.taps = np.asarray(taps, dtype=np.float64)
         self._rev_taps = np.ascontiguousarray(self.taps[::-1], dtype=np.float64)
+        self._taps_ptr = self._rev_taps.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         self.factor = max(1, int(factor))
         self.channels = max(1, int(channels))
         self.half = len(self.taps) // 2
         self._buf: np.ndarray = np.zeros((self.half, self.channels), dtype=np.float64)
         self._phase = 0
+        dll = load_sdm_library()
+        self._fir_fn = dll.fir_decimate_f64 if (dll is not None and hasattr(dll, "fir_decimate_f64")) else None
 
     def reset(self) -> None:
         self._buf = np.zeros((self.half, self.channels), dtype=np.float64)
@@ -156,16 +159,15 @@ class StreamingFirDecimator:
             return np.empty((0, self.channels), dtype=np.float64)
 
         n_out = (n_valid - idx_start + self.factor - 1) // self.factor
-        dll = load_sdm_library()
-        use_c = dll is not None and hasattr(dll, "fir_decimate_f64")
-        if use_c:
+        if self._fir_fn is not None:
             out_arr = np.empty((n_out, self.channels), dtype=np.float64)
-            taps_ptr = self._rev_taps.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
             n_taps = len(self._rev_taps)
+            taps_ptr = self._taps_ptr
+            fir_fn = self._fir_fn
             for c in range(self.channels):
                 col = np.ascontiguousarray(work[:, c], dtype=np.float64)
                 dst = np.empty(n_out, dtype=np.float64)
-                dll.fir_decimate_f64(
+                fir_fn(
                     col.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     n_out,
                     taps_ptr,
@@ -189,6 +191,25 @@ class StreamingFirDecimator:
         return res
 
 
+def dsd_cd_alignment_and_overlap(sample_rate: int) -> Tuple[int, int]:
+    """
+    Return `(bytes_per_out_sample, overlap_out_samples)` for exact linear-phase
+    overlap-warmed slicing of DSD64/128/256/512 bytes directly to 44.1 kHz PCM.
+    Every slice start/end must be a multiple of `bytes_per_out_sample`.
+    """
+    sr = int(sample_rate)
+    if sr not in (2822400, 5644800, 11289600, 22579200):
+        raise ValueError(f"Unsupported DSD sample rate {sr} Hz (expected DSD64/128/256/512).")
+    bytes_per_out = sr // (CD_SAMPLE_RATE * 8)  # 8 (DSD64), 16 (DSD128), 32 (DSD256), 64 (DSD512)
+    inter_factor = max(1, (sr // 8) // 352800)
+    inter_half = {1: 0, 2: 32, 4: 48, 8: 64}.get(inter_factor, 64)
+    # Composite half-width in Stage-1 bytes (Stage 3 half=256@88.2k + Stage 2 half=48@352.8k + inter + Stage 1)
+    half_s1_bytes = (256 * 4 + 48) * inter_factor + inter_half + 16
+    # Add 2 output samples of safety margin
+    ov_out = int(math.ceil(half_s1_bytes / float(bytes_per_out))) + 2
+    return bytes_per_out, ov_out
+
+
 class StreamingDsdToCdDecimator:
     """
     Multi-stage float64 streaming decimator from DSD64/128/256/512 bytes directly to 44.1 kHz Stereo.
@@ -204,8 +225,11 @@ class StreamingDsdToCdDecimator:
             raise ValueError(f"Unsupported DSD sample rate {sample_rate} Hz (expected DSD64/128/256/512).")
         self.sample_rate = int(sample_rate)
         self.channels = max(1, int(channels))
-        self._lut = _build_dsd_stage1_byte_lut(16, 0.0496, 12.0)
+        self._lut = np.ascontiguousarray(_build_dsd_stage1_byte_lut(16, 0.0496, 12.0), dtype=np.float64)
+        self._lut_ptr = self._lut.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         self._n_lut_bytes = self._lut.shape[0]
+        dll = load_sdm_library()
+        self._s1_fn = dll.dsd_stage1_lut_decimate8 if (dll is not None and hasattr(dll, "dsd_stage1_lut_decimate8")) else None
         # Pre-seed 8 bytes of DSD silence (0x69) to center linear-phase group delay
         self._left_pad = 8
         self._byte_hist = [bytearray(b"\x69" * self._left_pad) for _ in range(self.channels)]
@@ -237,7 +261,7 @@ class StreamingDsdToCdDecimator:
                 self._byte_hist[c].extend(ch_bytes[c][:n_bytes])
             if is_last:
                 self._byte_hist[c].extend(b"\x69" * (k_len - 1 - self._left_pad))
-            work_list.append(np.frombuffer(bytes(self._byte_hist[c]), dtype=np.uint8))
+            work_list.append(np.frombuffer(self._byte_hist[c], dtype=np.uint8))
 
         total_len = min(len(w) for w in work_list)
         n_out = total_len - k_len + 1
@@ -246,15 +270,14 @@ class StreamingDsdToCdDecimator:
                 self._byte_hist = [bytearray(b"\x69" * self._left_pad) for _ in range(self.channels)]
             return np.empty((0, self.channels), dtype=np.float64)
 
-        out = np.zeros((n_out, self.channels), dtype=np.float64)
-        lut = np.ascontiguousarray(self._lut, dtype=np.float64)
-        dll = load_sdm_library()
-        if dll is not None and hasattr(dll, "dsd_stage1_lut_decimate8"):
-            lut_ptr = lut.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        out = np.empty((n_out, self.channels), dtype=np.float64)
+        s1_fn = self._s1_fn
+        if s1_fn is not None:
+            lut_ptr = self._lut_ptr
             for c in range(self.channels):
-                w = np.ascontiguousarray(work_list[c], dtype=np.uint8)
+                w = work_list[c]
                 dst = np.empty(n_out, dtype=np.float64)
-                dll.dsd_stage1_lut_decimate8(
+                s1_fn(
                     w.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                     n_out,
                     lut_ptr,
@@ -263,6 +286,7 @@ class StreamingDsdToCdDecimator:
                 )
                 out[:, c] = dst
         else:
+            lut = self._lut
             for c in range(self.channels):
                 w = work_list[c]
                 acc = np.zeros(n_out, dtype=np.float64)
@@ -270,6 +294,8 @@ class StreamingDsdToCdDecimator:
                     acc += lut[bi, w[bi : bi + n_out]]
                 out[:, c] = acc
 
+        w = None
+        del work_list, w
         if is_last:
             self._byte_hist = [bytearray(b"\x69" * self._left_pad) for _ in range(self.channels)]
         else:
@@ -290,27 +316,91 @@ class StreamingDsdToCdDecimator:
         return pcm
 
 
+def decimate_overlap_slice_to_pcm44k(
+    ch_bytes: List[bytes],
+    sample_rate: int,
+    trim_left_out: int,
+    keep_out: int,
+) -> np.ndarray:
+    """
+    Decimate one overlap-padded planar DSD byte slice in isolation (stateless & GIL-free in C),
+    then trim left/right warm-up edges to return exact aligned 44.1 kHz Stereo PCM samples.
+    """
+    dec = StreamingDsdToCdDecimator(sample_rate=sample_rate, channels=len(ch_bytes))
+    pcm = dec.process_chunk(ch_bytes, is_last=True)
+    if pcm.shape[0] == 0:
+        return pcm
+    s = max(0, int(trim_left_out))
+    if keep_out <= 0:
+        return pcm[s:]
+    return pcm[s : s + int(keep_out)]
+
+
 def decimate_dsd_bytes_to_pcm44k(
     channel_data: List[bytes],
     sample_rate: int = 2822400,
-    chunk_bytes: int = 262144,
+    chunk_bytes: int = 1048576,
+    workers: int = 0,
+    progress_cb=None,
 ) -> np.ndarray:
-    """Decimate MSB-first planar DSD byte buffers to float64 44.1 kHz Stereo PCM."""
+    """Decimate MSB-first planar DSD byte buffers to float64 44.1 kHz Stereo PCM (parallel overlap-warmed)."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
     channels = len(channel_data)
     if channels == 0:
         return np.empty((0, 2), dtype=np.float64)
     total = min(len(c) for c in channel_data)
     if total == 0:
         return np.empty((0, 2), dtype=np.float64)
-    dec = StreamingDsdToCdDecimator(sample_rate=sample_rate, channels=channels)
-    outs = []
-    step = max(4096, int(chunk_bytes))
+
+    eff_workers = int(workers) if workers and workers > 0 else min(32, max(1, os.cpu_count() or 1))
+    b_per_out, ov_out = dsd_cd_alignment_and_overlap(sample_rate)
+    step = max(b_per_out * 512, (max(65536, int(chunk_bytes)) // b_per_out) * b_per_out)
+
+    # Single-threaded fast path for tiny clips
+    if eff_workers <= 1 or total <= step:
+        dec = StreamingDsdToCdDecimator(sample_rate=sample_rate, channels=channels)
+        outs = []
+        for off in range(0, total, step):
+            end = min(total, off + step)
+            part = dec.process_chunk([c[off:end] for c in channel_data], is_last=(end >= total))
+            if part.shape[0] > 0:
+                outs.append(part)
+            if progress_cb:
+                progress_cb(end, total)
+        return np.concatenate(outs, axis=0) if outs else np.empty((0, 2), dtype=np.float64)
+
+    ov_bytes = ov_out * b_per_out
+    slices = []
     for off in range(0, total, step):
         end = min(total, off + step)
-        part = dec.process_chunk([c[off:end] for c in channel_data], is_last=(end >= total))
-        if part.shape[0] > 0:
-            outs.append(part)
-    return np.concatenate(outs, axis=0) if outs else np.empty((0, 2), dtype=np.float64)
+        is_last_slice = (end >= total)
+        l_pad_in = min(off, ov_bytes)
+        # Ensure exact alignment for left overlap
+        l_pad_in = (l_pad_in // b_per_out) * b_per_out
+        r_pad_in = min(total - end, ov_bytes)
+        sl_start = off - l_pad_in
+        sl_end = end + r_pad_in
+        trim_l = l_pad_in // b_per_out
+        keep = -1 if is_last_slice else ((end - off) // b_per_out)
+        slices.append((sl_start, sl_end, trim_l, keep, end - off))
+
+    done_bytes = 0
+    results: List[Optional[np.ndarray]] = [None] * len(slices)
+    with ThreadPoolExecutor(max_workers=min(eff_workers, len(slices))) as pool:
+        futs = []
+        for idx, (s0, s1, tl, kp, core_b) in enumerate(slices):
+            sub_ch = [c[s0:s1] for c in channel_data]
+            fut = pool.submit(decimate_overlap_slice_to_pcm44k, sub_ch, sample_rate, tl, kp)
+            futs.append((idx, fut, core_b))
+        for idx, fut, core_b in futs:
+            results[idx] = fut.result()
+            done_bytes += core_b
+            if progress_cb:
+                progress_cb(done_bytes, total)
+    valid = [r for r in results if r is not None and r.shape[0] > 0]
+    return np.concatenate(valid, axis=0) if valid else np.empty((0, 2), dtype=np.float64)
 
 
 def resample_pcm_to_44k_float64(
@@ -461,6 +551,12 @@ class RedBookDitherer:
         self._rng = np.random.default_rng(int(seed))
         self._e1 = np.zeros(self.channels, dtype=np.float64)
         self._e2 = np.zeros(self.channels, dtype=np.float64)
+        dll = load_sdm_library()
+        self._shaped_fn = (
+            dll.redbook_dither_shaped_i16
+            if (dll is not None and hasattr(dll, "redbook_dither_shaped_i16"))
+            else None
+        )
 
     def reset(self) -> None:
         self._e1.fill(0.0)
@@ -491,6 +587,27 @@ class RedBookDitherer:
 
         # 2nd-order error feedback noise shaping: pushes noise energy above 15 kHz
         out = np.empty((n, ch), dtype="<i2")
+        if self._shaped_fn is not None:
+            shaped_fn = self._shaped_fn
+            for c in range(ch):
+                sc = np.ascontiguousarray(scaled[:, c], dtype=np.float64)
+                dc = np.ascontiguousarray(dither[:, c], dtype=np.float64)
+                oc = np.empty(n, dtype=np.int16)
+                e1_c = ctypes.c_double(float(self._e1[c]))
+                e2_c = ctypes.c_double(float(self._e2[c]))
+                shaped_fn(
+                    sc.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    dc.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    n,
+                    ctypes.byref(e1_c),
+                    ctypes.byref(e2_c),
+                    oc.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+                )
+                out[:, c] = oc
+                self._e1[c] = e1_c.value
+                self._e2[c] = e2_c.value
+            return out[:, 0] if was_1d else out
+
         c1, c2 = -1.5, 0.625
         for c in range(ch):
             e1 = float(self._e1[c])

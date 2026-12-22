@@ -1,4 +1,4 @@
-# SACD Studio v1.60 — Mastering, Archival & Disc Authoring Suite
+# SACD Studio v1.61 — Mastering, Archival & Disc Authoring Suite
 
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20SACD%20Studio-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/zgiachi)
 

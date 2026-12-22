@@ -829,7 +829,7 @@ def test_8_v155_packer_stripper_streaming_and_ui_pct():
             assert "tracker.update(j_idx + j_frac, total_jobs" in fh.read()
         with open("sacd_studio/ui/tabs/transcode_tab.py", "r", encoding="utf-8") as fh:
             tc_src = fh.read()
-            assert "{p}% — {m}" in tc_src and "100% — Completed" in tc_src
+            assert "cd_tracker.update(s, tot, m)" in tc_src and "100% — Completed" in tc_src
 
         # 5. CI workflow deduplicates branch/tag EXE builds with concurrency
         with open(".github/workflows/build-exe.yml", "r", encoding="utf-8") as fh:
@@ -1132,4 +1132,58 @@ def test_10_v160_library_preflight_report_c_decimator_and_ci():
     assert "build-linux:" in yml
     assert "build-macos:" in yml
     assert "publish-release:" in yml
+
+
+def test_11_parallel_cd_decimator_c_dither_and_progress():
+    """Verify native C shaped TPDF dither, parallel overlap-warmed CD decimation parity, and smooth intra-track progress."""
+    import wave
+    from sacd_studio.core.cd_exporter import export_files_to_redbook_cd
+    from sacd_studio.dsp.dsd_to_cd import RedBookDitherer, decimate_dsd_bytes_to_pcm44k
+
+    rng = np.random.default_rng(161)
+
+    # 1. Native C 2nd-order noise-shaped TPDF bit-exact parity vs Python fallback
+    pcm = (0.4 * np.sin(np.linspace(0, 200 * np.pi, 44100))[:, None] * np.array([[1.0, -0.7]])).astype(np.float64)
+    dc = RedBookDitherer("tpdf_shaped", channels=2, seed=99)
+    assert dc._shaped_fn is not None, "Native libsdm5 must expose redbook_dither_shaped_i16"
+    dp = RedBookDitherer("tpdf_shaped", channels=2, seed=99)
+    dp._shaped_fn = None
+    assert np.array_equal(dc.process(pcm), dp.process(pcm))
+
+    # 2. Overlap-warmed parallel decimation exact parity (DSD64 2ch, DSD64 6ch, DSD128 2ch)
+    for sr, ch, nb in ((2822400, 2, 300_000), (2822400, 6, 200_000), (5644800, 2, 300_000)):
+        data = [rng.integers(0, 256, size=nb, dtype=np.uint8).tobytes() for _ in range(ch)]
+        ref = decimate_dsd_bytes_to_pcm44k(data, sample_rate=sr, chunk_bytes=65536, workers=1)
+        par = decimate_dsd_bytes_to_pcm44k(data, sample_rate=sr, chunk_bytes=65536, workers=4)
+        assert ref.shape == par.shape and float(np.max(np.abs(ref - par))) < 1e-13
+
+    # 3. Single-track DSF -> Red Book WAV byte-exact parity & smooth monotonic progress
+    with tempfile.TemporaryDirectory(prefix="sacd_cd_par_") as tmp:
+        dsf = os.path.join(tmp, "single_10s.dsf")
+        n_b = int(2822400 // 8 * 10)
+        ch0 = rng.integers(0, 256, size=n_b, dtype=np.uint8).tobytes()
+        ch1 = rng.integers(0, 256, size=n_b, dtype=np.uint8).tobytes()
+        with StreamingDsfWriter(dsf, 2, 2822400) as dw:
+            dw.write_planar([ch0, ch1])
+
+        ev = []
+        r1 = export_files_to_redbook_cd([dsf], os.path.join(tmp, "o1"), dither_mode="tpdf_shaped", workers=1)
+        rp = export_files_to_redbook_cd(
+            [dsf],
+            os.path.join(tmp, "op"),
+            dither_mode="tpdf_shaped",
+            workers=4,
+            progress_cb=lambda s, t, m: ev.append((float(s) / float(t), m)),
+        )
+        with wave.open(r1["wav_files"][0], "rb") as w1, wave.open(rp["wav_files"][0], "rb") as wp:
+            assert w1.readframes(w1.getnframes()) == wp.readframes(wp.getnframes())
+        fracs = [f for f, _ in ev]
+        assert fracs[0] == 0.0 and fracs[-1] == 1.0
+        assert any(0.05 < f < 0.85 for f in fracs), f"Expected intra-track Pass 1 progress, got {fracs}"
+        assert all(a <= b for a, b in zip(fracs, fracs[1:]))
+
+    # 4. Burn Disc & Transcoder wrap CD export progress with ProgressTracker
+    assert "ProgressTracker" in open("sacd_studio/ui/tabs/burn_tab.py", "r", encoding="utf-8").read()
+    assert "ProgressTracker" in open("sacd_studio/ui/tabs/transcode_tab.py", "r", encoding="utf-8").read()
+
 

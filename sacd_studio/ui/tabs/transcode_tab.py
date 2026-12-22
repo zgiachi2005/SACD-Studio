@@ -9,6 +9,7 @@ import customtkinter as ctk
 
 from sacd_studio.core.cd_exporter import export_files_to_redbook_cd
 from sacd_studio.core.disk_check import check_disk_space, estimate_cd_export_bytes
+from sacd_studio.core.progress import ProgressTracker
 from sacd_studio.core.dsd_reader import (
     load_sdm_profile,
     probe_dsd_track,
@@ -546,8 +547,15 @@ class TranscodeTabMixin:
             self.tc_progress.set(0.0)
             self.var_tc_status.set("Exporting Red Book Audio CD (16-bit / 44.1 kHz + CUE)...")
 
+            cd_tracker = ProgressTracker(audio_duration_sec=sum(durs))
+
             def cd_worker():
                 try:
+                    def _on_cd_prog(s, tot, m):
+                        fr, lbl = cd_tracker.update(s, tot, m)
+                        if self.winfo_exists():
+                            self.after(0, lambda f=fr, txt=lbl: (self.tc_progress.set(f), self.var_tc_status.set(txt)))
+
                     res = export_files_to_redbook_cd(
                         paths=paths,
                         output_dir=eff_out,
@@ -555,15 +563,7 @@ class TranscodeTabMixin:
                         dither_mode=cd_dither,
                         clip_guard=cd_cg,
                         generate_cue=True,
-                        progress_cb=lambda i, tot, msg: (
-                            lambda f: self.after(
-                                0,
-                                lambda fr=f, p=int(round(f * 100.0)), m=msg: (
-                                    self.tc_progress.set(fr),
-                                    self.var_tc_status.set(f"{p}% — {m}"),
-                                ),
-                            )
-                        )(max(0.0, min(1.0, float(i) / max(1.0, float(tot))))),
+                        progress_cb=_on_cd_prog,
                         cancel_event=self.transcode_cancel,
                     )
                     cue_p = str(res.get("cue_path") or eff_out)
